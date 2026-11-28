@@ -1401,6 +1401,7 @@ where
                 };
 
                 let mut pending_on_track = None;
+                let ended = matches!(evt, RTCTrackEvent::OnClose(_)).then(|| track_id.clone());
 
                 if let RTCTrackEvent::OnOpen(init) = &evt {
                     let (id, track) = {
@@ -1544,6 +1545,16 @@ where
                     }
                 } else {
                     error!("Failed to get track_remote: {} for RTCTrackEvent", track_id);
+                }
+
+                // A track id may come back on a new slot (Safari reuses them), which must fire
+                // on_track again.
+                if let Some(ended) = ended {
+                    self.inner
+                        .track_remote_events_tx
+                        .lock()
+                        .await
+                        .remove(&ended);
                 }
 
                 if let Some(track_remote) = pending_on_track {

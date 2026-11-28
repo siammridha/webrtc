@@ -532,6 +532,9 @@ pub trait PeerConnection: crate::sealed::Sealed + Send + Sync + 'static {
     /// progress.
     async fn pending_local_description(&self) -> Option<RTCSessionDescription>;
 
+    /// See [signalingState](https://www.w3.org/TR/webrtc/#dom-peerconnection-signalingstate)
+    async fn signaling_state(&self) -> RTCSignalingState;
+
     /// Returns whether the remote peer supports trickle ICE.
     ///
     /// Read from the remote description's `ice-options` attribute (RFC 8838, RFC 9429 §4.1.17).
@@ -1236,6 +1239,11 @@ impl PeerConnection for PeerConnectionImpl {
     async fn pending_local_description(&self) -> Option<RTCSessionDescription> {
         let core = self.inner.core.lock().await;
         core.pending_local_description()
+    }
+
+    async fn signaling_state(&self) -> RTCSignalingState {
+        let core = self.inner.core.lock().await;
+        core.signaling_state()
     }
 
     async fn can_trickle_ice_candidates(&self) -> Option<bool> {
