@@ -1394,6 +1394,8 @@ where
                     RTCTrackEvent::OnError(id) => id,
                     RTCTrackEvent::OnClosing(id) => id,
                     RTCTrackEvent::OnClose(id) => id,
+                    RTCTrackEvent::OnMute(id) => id,
+                    RTCTrackEvent::OnUnmute(id) => id,
                     _ => {
                         warn!("Ignoring unknown RTCTrackEvent variant");
                         return;
@@ -1401,6 +1403,7 @@ where
                 };
 
                 let mut pending_on_track = None;
+                let mut pending_on_remove_track = None;
                 let ended = matches!(evt, RTCTrackEvent::OnClose(_)).then(|| track_id.clone());
 
                 if let RTCTrackEvent::OnOpen(init) = &evt {
@@ -1524,6 +1527,22 @@ where
                             "OnEnded",
                             evt_tx.try_send(TrackRemoteEvent::OnEnded),
                         ),
+                        RTCTrackEvent::OnMute(track_id) => {
+                            pending_on_remove_track = Some(Arc::clone(&track_remote));
+                            (
+                                track_id,
+                                "OnMute",
+                                evt_tx.try_send(TrackRemoteEvent::OnMute),
+                            )
+                        }
+                        RTCTrackEvent::OnUnmute(track_id) => {
+                            pending_on_track = Some(Arc::clone(&track_remote));
+                            (
+                                track_id,
+                                "OnUnmute",
+                                evt_tx.try_send(TrackRemoteEvent::OnUnmute),
+                            )
+                        }
                         _ => {
                             warn!("Ignoring unknown RTCTrackEvent variant");
                             return;
@@ -1545,6 +1564,10 @@ where
                     }
                 } else {
                     error!("Failed to get track_remote: {} for RTCTrackEvent", track_id);
+                }
+
+                if let Some(track_remote) = pending_on_remove_track {
+                    self.inner.handler.on_remove_track(track_remote).await;
                 }
 
                 // A track id may come back on a new slot (Safari reuses them), which must fire

@@ -1,5 +1,5 @@
-//! Safari reuses a track id when it puts a new track on a new slot after stopping the old one.
-//! The new track must fire `on_track` again.
+//! The async peer reports remote tracks as Safari does: a track id reused on a new slot is a new
+//! track, and a line the remote peer stops sending on removes its track until it sends again.
 
 use anyhow::Result;
 use bytes::BytesMut;
@@ -17,11 +17,11 @@ use rtc::peer_connection::transport::RTCDtlsRole;
 use rtc::peer_connection::transport::{CandidateConfig, CandidateHostConfig, RTCIceCandidate};
 use rtc::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtc::rtp;
-use rtc::rtp_transceiver::RTCRtpSenderId;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,
 };
+use rtc::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverDirection};
 use rtc::sansio::Protocol;
 use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use std::net::SocketAddr;
@@ -41,6 +41,7 @@ struct Handler {
     gather_complete_tx: Sender<()>,
     state_tx: Sender<RTCPeerConnectionState>,
     track_tx: Sender<Vec<u32>>,
+    remove_tx: Sender<Vec<u32>>,
 }
 
 #[async_trait::async_trait]
@@ -57,6 +58,10 @@ impl PeerConnectionEventHandler for Handler {
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
         let _ = self.track_tx.try_send(track.ssrcs().await);
+    }
+
+    async fn on_remove_track(&self, track: Arc<dyn TrackRemote>) {
+        let _ = self.remove_tx.try_send(track.ssrcs().await);
     }
 }
 
@@ -95,18 +100,16 @@ struct Rtc {
     local_addr: SocketAddr,
     rtc_connected: bool,
     webrtc_connected: bool,
+    webrtc_pc: Arc<dyn PeerConnection>,
+    state_rx: Receiver<RTCPeerConnectionState>,
+    track_rx: Receiver<Vec<u32>>,
+    remove_rx: Receiver<Vec<u32>>,
 }
 
 impl Rtc {
     /// Drives both peers until `on_track` reports a track, sending RTP from `sender` once
     /// both are connected.
-    async fn until_track(
-        &mut self,
-        sender: RTCRtpSenderId,
-        ssrc: u32,
-        state_rx: &mut Receiver<RTCPeerConnectionState>,
-        track_rx: &mut Receiver<Vec<u32>>,
-    ) -> Result<Vec<u32>> {
+    async fn until_track(&mut self, sender: RTCRtpSenderId, ssrc: u32) -> Result<Vec<u32>> {
         let mut buf = vec![0u8; 2000];
         let mut sequence_number: u16 = 0;
         let start = Instant::now();
@@ -124,10 +127,10 @@ impl Rtc {
                     self.rtc_connected = state == RTCPeerConnectionState::Connected;
                 }
             }
-            while let Ok(state) = state_rx.try_recv() {
+            while let Ok(state) = self.state_rx.try_recv() {
                 self.webrtc_connected = state == RTCPeerConnectionState::Connected;
             }
-            if let Ok(ssrcs) = track_rx.try_recv() {
+            if let Ok(ssrcs) = self.track_rx.try_recv() {
                 return Ok(ssrcs);
             }
             if self.rtc_connected && self.webrtc_connected {
@@ -168,7 +171,8 @@ impl Rtc {
     }
 
     /// The sans-IO peer offers and the async peer answers.
-    async fn negotiate(&mut self, webrtc_pc: &Arc<dyn PeerConnection>) -> Result<()> {
+    async fn negotiate(&mut self) -> Result<()> {
+        let webrtc_pc = &self.webrtc_pc;
         let offer = self.pc.create_offer(None)?;
         self.pc
             .set_local_description(Instant::now(), offer.clone())?;
@@ -187,16 +191,14 @@ impl Rtc {
     }
 }
 
-#[test]
-fn a_reused_track_id_on_a_new_slot_fires_on_track_again() {
-    block_on(run_test()).unwrap();
-}
-
-async fn run_test() -> Result<()> {
+/// Connects the two peers with a data channel and one camera line, and waits for the camera's
+/// first `on_track`.
+async fn connect() -> Result<(Rtc, RTCRtpSenderId)> {
     let runtime = runtime();
     let (gather_complete_tx, mut gather_complete_rx) = channel::<()>(1);
-    let (state_tx, mut state_rx) = channel::<RTCPeerConnectionState>(8);
-    let (track_tx, mut track_rx) = channel::<Vec<u32>>(4);
+    let (state_tx, state_rx) = channel::<RTCPeerConnectionState>(8);
+    let (track_tx, track_rx) = channel::<Vec<u32>>(4);
+    let (remove_tx, remove_rx) = channel::<Vec<u32>>(4);
     let config = RTCConfigurationBuilder::new().build();
 
     let mut webrtc_media_engine = MediaEngine::default();
@@ -209,6 +211,7 @@ async fn run_test() -> Result<()> {
                 gather_complete_tx,
                 state_tx,
                 track_tx,
+                remove_tx,
             }))
             .with_runtime(runtime.clone())
             .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
@@ -239,6 +242,10 @@ async fn run_test() -> Result<()> {
         local_addr,
         rtc_connected: false,
         webrtc_connected: false,
+        webrtc_pc,
+        state_rx,
+        track_rx,
+        remove_rx,
     };
 
     let candidate = CandidateHostConfig {
@@ -258,29 +265,66 @@ async fn run_test() -> Result<()> {
     // Keeps a live section, and so the ICE details, while the only media line is rejected.
     rtc.pc.create_data_channel("app", None)?;
     let first = rtc.pc.add_track(camera(0x1111))?;
-    rtc.negotiate(&webrtc_pc).await?;
+    rtc.negotiate().await?;
     let _ = timeout(Duration::from_secs(5), gather_complete_rx.recv()).await;
-    let ssrcs = rtc
-        .until_track(first, 0x1111, &mut state_rx, &mut track_rx)
-        .await?;
+    let ssrcs = rtc.until_track(first, 0x1111).await?;
     assert_eq!(ssrcs, [0x1111]);
+    Ok((rtc, first))
+}
 
-    let slot = rtc.pc.get_transceivers().next().expect("one slot");
-    rtc.pc.rtp_transceiver(slot).expect("the slot").stop()?;
-    rtc.negotiate(&webrtc_pc).await?;
-
-    let second = rtc.pc.add_track(camera(0x2222))?;
-    rtc.negotiate(&webrtc_pc).await?;
-    let ssrcs = rtc
-        .until_track(second, 0x2222, &mut state_rx, &mut track_rx)
-        .await?;
-    assert_eq!(
-        ssrcs,
-        [0x2222],
-        "the same track id on a new slot is a new track"
-    );
-
-    webrtc_pc.close().await?;
-    rtc.pc.close()?;
+async fn close(rtc: Rtc) -> Result<()> {
+    rtc.webrtc_pc.close().await?;
+    let mut pc = rtc.pc;
+    pc.close()?;
     Ok(())
+}
+
+fn camera_slot(rtc: &mut Rtc) -> rtc::rtp_transceiver::RTCRtpTransceiverId {
+    rtc.pc.get_transceivers().next().expect("one slot")
+}
+
+#[test]
+fn a_reused_track_id_on_a_new_slot_fires_on_track_again() {
+    block_on(async {
+        let (mut rtc, _) = connect().await?;
+        let slot = camera_slot(&mut rtc);
+        rtc.pc.rtp_transceiver(slot).expect("the slot").stop()?;
+        rtc.negotiate().await?;
+
+        let second = rtc.pc.add_track(camera(0x2222))?;
+        rtc.negotiate().await?;
+        let ssrcs = rtc.until_track(second, 0x2222).await?;
+        assert_eq!(
+            ssrcs,
+            [0x2222],
+            "the same track id on a new slot is a new track"
+        );
+        close(rtc).await
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_line_the_remote_stops_sending_on_removes_its_track_until_it_sends_again() {
+    block_on(async {
+        let (mut rtc, first) = connect().await?;
+        let slot = camera_slot(&mut rtc);
+        rtc.pc
+            .rtp_transceiver(slot)
+            .expect("the slot")
+            .set_direction(RTCRtpTransceiverDirection::Inactive);
+        rtc.negotiate().await?;
+        let removed = timeout(Duration::from_secs(5), rtc.remove_rx.recv()).await?;
+        assert_eq!(removed, Some(vec![0x1111]), "on_remove_track fires");
+
+        rtc.pc
+            .rtp_transceiver(slot)
+            .expect("the slot")
+            .set_direction(RTCRtpTransceiverDirection::Sendrecv);
+        rtc.negotiate().await?;
+        let ssrcs = rtc.until_track(first, 0x1111).await?;
+        assert_eq!(ssrcs, [0x1111], "on_track fires again with the same track");
+        close(rtc).await
+    })
+    .unwrap();
 }

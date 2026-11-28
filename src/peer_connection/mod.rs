@@ -170,8 +170,13 @@ pub trait PeerConnectionEventHandler: Send + Sync + 'static {
     /// Called when a remote peer creates a data channel
     async fn on_data_channel(&self, _data_channel: Arc<dyn DataChannel>) {}
 
-    /// Called when a remote track is received
+    /// Called when a remote track is received, and again with the same track when the remote
+    /// peer sends on its line after an [`on_remove_track`](Self::on_remove_track).
     async fn on_track(&self, _track: Arc<dyn TrackRemote>) {}
+
+    /// Called when the remote peer stops sending on a track's line, by direction or by stopping
+    /// it: a browser's `removetrack` on the track's streams. The track is muted, not ended.
+    async fn on_remove_track(&self, _track: Arc<dyn TrackRemote>) {}
 }
 
 /// Builder for constructing a [`PeerConnection`].
