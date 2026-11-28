@@ -171,7 +171,8 @@ pub trait PeerConnectionEventHandler: Send + Sync + 'static {
     async fn on_data_channel(&self, _data_channel: Arc<dyn DataChannel>) {}
 
     /// Called when a remote track is received, and again with the same track when the remote
-    /// peer sends on its line after an [`on_remove_track`](Self::on_remove_track).
+    /// peer sends on its line after an [`on_remove_track`](Self::on_remove_track). The track
+    /// added back stays muted until its first packet.
     async fn on_track(&self, _track: Arc<dyn TrackRemote>) {}
 
     /// Called when the remote peer stops sending on a track's line, by direction or by stopping

@@ -1394,6 +1394,8 @@ where
                     RTCTrackEvent::OnError(id) => id,
                     RTCTrackEvent::OnClosing(id) => id,
                     RTCTrackEvent::OnClose(id) => id,
+                    RTCTrackEvent::OnRemove(id) => id,
+                    RTCTrackEvent::OnAddBack(id) => id,
                     RTCTrackEvent::OnMute(id) => id,
                     RTCTrackEvent::OnUnmute(id) => id,
                     _ => {
@@ -1527,22 +1529,24 @@ where
                             "OnEnded",
                             evt_tx.try_send(TrackRemoteEvent::OnEnded),
                         ),
-                        RTCTrackEvent::OnMute(track_id) => {
+                        RTCTrackEvent::OnRemove(track_id) => {
                             pending_on_remove_track = Some(Arc::clone(&track_remote));
-                            (
-                                track_id,
-                                "OnMute",
-                                evt_tx.try_send(TrackRemoteEvent::OnMute),
-                            )
+                            (track_id, "OnRemove", Ok(()))
                         }
-                        RTCTrackEvent::OnUnmute(track_id) => {
+                        RTCTrackEvent::OnAddBack(track_id) => {
                             pending_on_track = Some(Arc::clone(&track_remote));
-                            (
-                                track_id,
-                                "OnUnmute",
-                                evt_tx.try_send(TrackRemoteEvent::OnUnmute),
-                            )
+                            (track_id, "OnAddBack", Ok(()))
                         }
+                        RTCTrackEvent::OnMute(track_id) => (
+                            track_id,
+                            "OnMute",
+                            evt_tx.try_send(TrackRemoteEvent::OnMute),
+                        ),
+                        RTCTrackEvent::OnUnmute(track_id) => (
+                            track_id,
+                            "OnUnmute",
+                            evt_tx.try_send(TrackRemoteEvent::OnUnmute),
+                        ),
                         _ => {
                             warn!("Ignoring unknown RTCTrackEvent variant");
                             return;

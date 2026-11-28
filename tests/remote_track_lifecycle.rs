@@ -1,5 +1,6 @@
 //! The async peer reports remote tracks as Safari does: a track id reused on a new slot is a new
-//! track, and a line the remote peer stops sending on removes its track until it sends again.
+//! track, a line the remote peer stops sending on removes and mutes its track until it sends
+//! again, and the track added back unmutes on its first packet.
 
 use anyhow::Result;
 use bytes::BytesMut;
@@ -27,7 +28,7 @@ use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use webrtc::media_stream::track_remote::TrackRemote;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::RTCIceGatheringState;
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
 use webrtc::runtime::{AsyncUdpSocket, Receiver, Sender, channel};
@@ -40,8 +41,8 @@ const TRACK_ID: &str = "camera";
 struct Handler {
     gather_complete_tx: Sender<()>,
     state_tx: Sender<RTCPeerConnectionState>,
-    track_tx: Sender<Vec<u32>>,
-    remove_tx: Sender<Vec<u32>>,
+    track_tx: Sender<Arc<dyn TrackRemote>>,
+    remove_tx: Sender<Arc<dyn TrackRemote>>,
 }
 
 #[async_trait::async_trait]
@@ -57,11 +58,11 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        let _ = self.track_tx.try_send(track.ssrcs().await);
+        let _ = self.track_tx.try_send(track);
     }
 
     async fn on_remove_track(&self, track: Arc<dyn TrackRemote>) {
-        let _ = self.remove_tx.try_send(track.ssrcs().await);
+        let _ = self.remove_tx.try_send(track);
     }
 }
 
@@ -102,20 +103,35 @@ struct Rtc {
     webrtc_connected: bool,
     webrtc_pc: Arc<dyn PeerConnection>,
     state_rx: Receiver<RTCPeerConnectionState>,
-    track_rx: Receiver<Vec<u32>>,
-    remove_rx: Receiver<Vec<u32>>,
+    track_rx: Receiver<Arc<dyn TrackRemote>>,
+    remove_rx: Receiver<Arc<dyn TrackRemote>>,
 }
 
 impl Rtc {
     /// Drives both peers until `on_track` reports a track, sending RTP from `sender` once
     /// both are connected.
-    async fn until_track(&mut self, sender: RTCRtpSenderId, ssrc: u32) -> Result<Vec<u32>> {
+    async fn until_track(
+        &mut self,
+        sender: RTCRtpSenderId,
+        ssrc: u32,
+    ) -> Result<Arc<dyn TrackRemote>> {
+        self.drive(Some((sender, ssrc)), |rtc| rtc.track_rx.try_recv().ok())
+            .await
+    }
+
+    /// Drives both peers until `done` returns a value, sending RTP as `send` (sender, SSRC)
+    /// once both are connected.
+    async fn drive<T>(
+        &mut self,
+        send: Option<(RTCRtpSenderId, u32)>,
+        mut done: impl FnMut(&mut Self) -> Option<T>,
+    ) -> Result<T> {
         let mut buf = vec![0u8; 2000];
         let mut sequence_number: u16 = 0;
         let start = Instant::now();
         loop {
             if start.elapsed() > Duration::from_secs(15) {
-                anyhow::bail!("timeout waiting for on_track");
+                anyhow::bail!("timeout driving the peers");
             }
             while let Some(msg) = self.pc.poll_write() {
                 self.socket
@@ -130,10 +146,12 @@ impl Rtc {
             while let Ok(state) = self.state_rx.try_recv() {
                 self.webrtc_connected = state == RTCPeerConnectionState::Connected;
             }
-            if let Ok(ssrcs) = self.track_rx.try_recv() {
-                return Ok(ssrcs);
+            if let Some(value) = done(self) {
+                return Ok(value);
             }
-            if self.rtc_connected && self.webrtc_connected {
+            if let (Some((sender, ssrc)), true) =
+                (send, self.rtc_connected && self.webrtc_connected)
+            {
                 let packet = rtp::packet::Packet {
                     header: rtp::header::Header {
                         version: 2,
@@ -193,12 +211,12 @@ impl Rtc {
 
 /// Connects the two peers with a data channel and one camera line, and waits for the camera's
 /// first `on_track`.
-async fn connect() -> Result<(Rtc, RTCRtpSenderId)> {
+async fn connect() -> Result<(Rtc, RTCRtpSenderId, Arc<dyn TrackRemote>)> {
     let runtime = runtime();
     let (gather_complete_tx, mut gather_complete_rx) = channel::<()>(1);
     let (state_tx, state_rx) = channel::<RTCPeerConnectionState>(8);
-    let (track_tx, track_rx) = channel::<Vec<u32>>(4);
-    let (remove_tx, remove_rx) = channel::<Vec<u32>>(4);
+    let (track_tx, track_rx) = channel::<Arc<dyn TrackRemote>>(4);
+    let (remove_tx, remove_rx) = channel::<Arc<dyn TrackRemote>>(4);
     let config = RTCConfigurationBuilder::new().build();
 
     let mut webrtc_media_engine = MediaEngine::default();
@@ -267,9 +285,22 @@ async fn connect() -> Result<(Rtc, RTCRtpSenderId)> {
     let first = rtc.pc.add_track(camera(0x1111))?;
     rtc.negotiate().await?;
     let _ = timeout(Duration::from_secs(5), gather_complete_rx.recv()).await;
-    let ssrcs = rtc.until_track(first, 0x1111).await?;
-    assert_eq!(ssrcs, [0x1111]);
-    Ok((rtc, first))
+    let track = rtc.until_track(first, 0x1111).await?;
+    assert_eq!(track.ssrcs().await, [0x1111]);
+    Ok((rtc, first, track))
+}
+
+/// The track's mute and unmute events seen so far, skipping media.
+fn mute_events(track: &Arc<dyn TrackRemote>) -> Vec<bool> {
+    let mut events = vec![];
+    while let Some(Some(event)) = track.poll().now_or_never() {
+        match event {
+            TrackRemoteEvent::OnMute => events.push(true),
+            TrackRemoteEvent::OnUnmute => events.push(false),
+            _ => {}
+        }
+    }
+    events
 }
 
 async fn close(rtc: Rtc) -> Result<()> {
@@ -286,16 +317,16 @@ fn camera_slot(rtc: &mut Rtc) -> rtc::rtp_transceiver::RTCRtpTransceiverId {
 #[test]
 fn a_reused_track_id_on_a_new_slot_fires_on_track_again() {
     block_on(async {
-        let (mut rtc, _) = connect().await?;
+        let (mut rtc, _, _) = connect().await?;
         let slot = camera_slot(&mut rtc);
         rtc.pc.rtp_transceiver(slot).expect("the slot").stop()?;
         rtc.negotiate().await?;
 
         let second = rtc.pc.add_track(camera(0x2222))?;
         rtc.negotiate().await?;
-        let ssrcs = rtc.until_track(second, 0x2222).await?;
+        let track = rtc.until_track(second, 0x2222).await?;
         assert_eq!(
-            ssrcs,
+            track.ssrcs().await,
             [0x2222],
             "the same track id on a new slot is a new track"
         );
@@ -307,23 +338,42 @@ fn a_reused_track_id_on_a_new_slot_fires_on_track_again() {
 #[test]
 fn a_line_the_remote_stops_sending_on_removes_its_track_until_it_sends_again() {
     block_on(async {
-        let (mut rtc, first) = connect().await?;
+        let (mut rtc, first, track) = connect().await?;
         let slot = camera_slot(&mut rtc);
         rtc.pc
             .rtp_transceiver(slot)
             .expect("the slot")
             .set_direction(RTCRtpTransceiverDirection::Inactive);
         rtc.negotiate().await?;
-        let removed = timeout(Duration::from_secs(5), rtc.remove_rx.recv()).await?;
-        assert_eq!(removed, Some(vec![0x1111]), "on_remove_track fires");
+        let removed = timeout(Duration::from_secs(5), rtc.remove_rx.recv())
+            .await?
+            .expect("on_remove_track fires");
+        assert!(
+            Arc::ptr_eq(&removed, &track),
+            "the removed track is the open one"
+        );
+        assert_eq!(mute_events(&track), [true], "the removed track is muted");
 
         rtc.pc
             .rtp_transceiver(slot)
             .expect("the slot")
             .set_direction(RTCRtpTransceiverDirection::Sendrecv);
         rtc.negotiate().await?;
-        let ssrcs = rtc.until_track(first, 0x1111).await?;
-        assert_eq!(ssrcs, [0x1111], "on_track fires again with the same track");
+        let added = rtc.drive(None, |rtc| rtc.track_rx.try_recv().ok()).await?;
+        assert!(
+            Arc::ptr_eq(&added, &track),
+            "on_track fires again with the same track, before any packet"
+        );
+        sleep(Duration::from_millis(300)).await;
+        assert!(
+            mute_events(&track).is_empty(),
+            "it stays muted until a packet arrives"
+        );
+
+        let unmuted = rtc
+            .drive(Some((first, 0x1111)), |_| mute_events(&track).pop())
+            .await?;
+        assert!(!unmuted, "its first packet unmutes it");
         close(rtc).await
     })
     .unwrap();
