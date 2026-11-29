@@ -2,24 +2,19 @@
 //!
 //! This is the async-API port of the sansio `rtc/rtc/tests/rtcp_processing_interop.rs`.
 //!
-//! With an interceptor on the chain marking inbound RTCP for the application (it is otherwise
-//! consumed by the interceptors before the application can see it), it verifies **both**
-//! directions of RTCP delivery:
+//! It verifies **both** directions of RTCP delivery:
 //!
 //! * **Receiver side** — the receiving peer surfaces RTCP about the stream it is receiving
 //!   (the sender's Sender Reports) via `TrackRemoteEvent::OnRtcpPacket`.
-//! * **Sender side** — the sending peer surfaces RTCP feedback about its own sent stream via the
-//!   new `TrackLocal::poll` → `TrackLocalEvent::OnRtcpPacket`. This relies on the endpoint
-//!   handler tagging inbound RTCP with a *sender's* track id and the driver routing it to the
-//!   local track.
+//! * **Sender side** — with no interceptor of its own, the sending peer gets the keyframe
+//!   requests (PLI) about its sent stream via `TrackLocal::poll` → `TrackLocalEvent::OnRtcpPacket`,
+//!   as a browser's encoder does, and only on the track they are about. The Receiver Reports sent
+//!   alongside must not appear.
 //!
-//! The two arms differ in which interceptor does the marking. [`DeliverAllRtcp`] vouches for every
-//! inbound RTCP packet; [`RtcpForwarderInterceptor`] vouches only for keyframe requests. The
-//! receiver drives real PLIs, and the Receiver Reports it also emits are what proves the drop
-//! half: under the narrowing arm they reach the chain and must not appear.
+//! The receiver reads everything, through [`DeliverAllRtcp`].
 //!
-//! Topology: two async webrtc peers. The offerer sends a VP8 track; the answerer receives
-//! it. (See `examples/rtcp-processing` for the single-peer version.)
+//! Topology: two async webrtc peers. The offerer sends two VP8 tracks; the answerer receives
+//! them and asks for a keyframe on the first only. (See `examples/rtcp-processing` for the single-peer version.)
 
 use rtc::sansio;
 use rtc::shared::error::Error;
@@ -56,49 +51,14 @@ use webrtc::runtime::{Runtime, Sender, channel};
 mod common;
 use common::{block_on, interval, runtime, timeout};
 
+const ASKED_TRACK_ID: &str = "rtcp-test-video";
+
 // ============================================================================
-// RTCP Forwarder Interceptor — surfaces inbound keyframe requests, drops the rest.
+// Interceptors
 // ============================================================================
-
-/// Builder for the [`RtcpForwarderInterceptor`].
-#[derive(Default)]
-struct RtcpForwarderBuilder;
-
-impl RtcpForwarderBuilder {
-    fn new() -> Self {
-        Self
-    }
-
-    fn build(self) -> RtcpForwarderInterceptor {
-        RtcpForwarderInterceptor {
-            read_queue: VecDeque::new(),
-            write_queue: VecDeque::new(),
-        }
-    }
-}
-
-/// Passes inbound keyframe requests — PLI and FIR — on to the application, and drops every other
-/// inbound RTCP packet.
-///
-/// The rest of the inbound RTCP is for the interceptors: a receiver report feeds the sender
-/// statistics, a NACK is answered by the responder, transport-wide feedback drives the bandwidth
-/// estimate. A keyframe request is the exception — only the application can answer it, because
-/// only the application knows what is producing the stream.
-///
-/// **Last** in the chain, so every interceptor has already seen the whole of the inbound RTCP
-/// before this one narrows it down. What it keeps, it marks with `Attribute::DeliverToApplication`;
-/// that is what gets a packet past the stage which ends the inbound RTCP path, and it leaves
-/// everything unmarked stopping there as usual.
-struct RtcpForwarderInterceptor {
-    read_queue: VecDeque<TaggedPacket>,
-    write_queue: VecDeque<TaggedPacket>,
-}
 
 /// Hands every inbound RTCP packet to the application, for the arm of this test that wants the lot.
 ///
-/// The counterpart to [`RtcpForwarderInterceptor`]: same mechanism, no predicate. Together they are
-/// what replaced a chain-wide "deliver inbound RTCP" switch — the choice is per-packet now, made by
-/// an interceptor that knows which packets the application can act on.
 #[derive(Default)]
 struct DeliverAllRtcp {
     read_queue: VecDeque<TaggedPacket>,
@@ -150,56 +110,9 @@ impl Interceptor for DeliverAllRtcp {
 }
 
 /// Whether an RTCP packet is a request for a keyframe.
-fn is_keyframe_request(packet: &Box<dyn rtc::rtcp::Packet>) -> bool {
+fn is_keyframe_request(packet: &dyn rtc::rtcp::Packet) -> bool {
     let payload = packet.as_any();
     payload.is::<PictureLossIndication>() || payload.is::<FullIntraRequest>()
-}
-
-impl sansio::Protocol<TaggedPacket, TaggedPacket, ()> for RtcpForwarderInterceptor {
-    type Rout = TaggedPacket;
-    type Wout = TaggedPacket;
-    type Eout = ();
-    type Error = Error;
-    type Time = std::time::Instant;
-
-    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        if let Packet::Rtcp(packets) = &msg.message.packet {
-            let requests: Vec<Box<dyn rtc::rtcp::Packet>> = packets
-                .iter()
-                .filter(|packet| is_keyframe_request(packet))
-                .cloned()
-                .collect();
-            if requests.is_empty() {
-                // Not the application's business, and the interceptors have already acted on it.
-                return Ok(());
-            }
-            msg.message.packet = Packet::Rtcp(requests);
-            // Inbound RTCP stops at the end of the chain unless something vouches for it.
-            msg.message.add(Attribute::DeliverToApplication);
-        }
-        self.read_queue.push_back(msg);
-        Ok(())
-    }
-
-    fn poll_read(&mut self) -> Option<Self::Rout> {
-        self.read_queue.pop_front()
-    }
-
-    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.write_queue.push_back(msg);
-        Ok(())
-    }
-
-    fn poll_write(&mut self) -> Option<Self::Wout> {
-        self.write_queue.pop_front()
-    }
-}
-
-impl Interceptor for RtcpForwarderInterceptor {
-    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
-    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 }
 
 // ============================================================================
@@ -248,6 +161,9 @@ impl PeerConnectionEventHandler for AnswererHandler {
     }
 
     async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
+        if track.track_id().await != ASKED_TRACK_ID {
+            return;
+        }
         // Read RTCP about the received stream. Without an interceptor marking it for the
         // application these OnRtcpPacket events never arrive (the interceptors consume it first).
         let rtcp_count = Arc::clone(&self.rtcp_count);
@@ -267,8 +183,8 @@ impl PeerConnectionEventHandler for AnswererHandler {
         // Periodically request a keyframe (PLI) from the sender, alongside a Receiver Report
         // about the same stream. This deterministically gives the sender inbound RTCP feedback
         // about its own stream, which it reads via TrackLocal::poll — without relying on periodic
-        // report generation. The report is the packet the sender's forwarder has to *drop*, and
-        // sending it explicitly is what makes that assertion mean something.
+        // report generation. The report is the packet the sender must *not* see, and sending it
+        // explicitly is what makes that assertion mean something.
         let media_ssrc = track.ssrcs().await.first().copied();
         self.runtime.spawn(Box::pin(async move {
             let mut ticker = interval(Duration::from_millis(200));
@@ -308,13 +224,12 @@ impl PeerConnectionEventHandler for AnswererHandler {
 /// A media engine with a single VP8 codec plus the default interceptors, on a chain whose
 /// inbound RTCP is readable by the application.
 ///
-/// `keyframe_requests_only` adds the [`RtcpForwarderInterceptor`], which narrows what the
-/// application sees to PLI and FIR. Only a peer that is *sending* can be asked for a keyframe, so
-/// the receiving peer leaves it off and reads the reports it is about.
+/// `deliver_all_rtcp` adds [`DeliverAllRtcp`], for the receiving peer that reads the reports
+/// about its stream. The sending peer leaves it off: keyframe requests reach it anyway.
 async fn build_peer(
     runtime: Arc<dyn Runtime>,
     handler: Arc<dyn PeerConnectionEventHandler>,
-    keyframe_requests_only: bool,
+    deliver_all_rtcp: bool,
 ) -> Arc<dyn PeerConnection> {
     let mut media_engine = MediaEngine::default();
     media_engine
@@ -337,13 +252,10 @@ async fn build_peer(
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)
         .expect("default interceptors");
 
-    // Inbound RTCP is for the interceptors unless one of them marks a packet for the application.
-    // Both arms mark; they differ in what they are willing to vouch for. Application-most either
-    // way, so every interceptor has already seen the whole of the inbound RTCP first.
-    let registry = if keyframe_requests_only {
-        registry.with(Slot::from(14_000), RtcpForwarderBuilder::new().build())
-    } else {
+    let registry = if deliver_all_rtcp {
         registry.with(Slot::from(14_000), DeliverAllRtcp::default())
+    } else {
+        registry
     };
 
     let pc = PeerConnectionBuilder::new()
@@ -368,6 +280,7 @@ fn test_rtcp_processing_webrtc2webrtc() {
         let runtime = runtime();
 
         const VIDEO_SSRC: u32 = 0x00DE_CAFE;
+        const OTHER_SSRC: u32 = 0x00BE_EF00;
 
         // Offerer that SENDS a VP8 track.
         let (off_gather_tx, mut off_gather_rx) = channel::<()>(1);
@@ -378,14 +291,13 @@ fn test_rtcp_processing_webrtc2webrtc() {
                 gather_complete_tx: off_gather_tx,
                 connected_tx: off_conn_tx,
             }),
-            // The offerer sends, so it is the peer that gets asked for keyframes.
-            true,
+            false,
         )
         .await;
 
         let video_track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
             "rtcp-test-stream".to_owned(),
-            "rtcp-test-video".to_owned(),
+            ASKED_TRACK_ID.to_owned(),
             "rtcp-test-label".to_owned(),
             RtpCodecKind::Video,
             vec![RTCRtpEncodingParameters {
@@ -407,6 +319,30 @@ fn test_rtcp_processing_webrtc2webrtc() {
             .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal>)
             .await
             .expect("add video track");
+        let other_track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            "rtcp-test-stream".to_owned(),
+            "rtcp-test-other".to_owned(),
+            "rtcp-test-other".to_owned(),
+            RtpCodecKind::Video,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(OTHER_SSRC),
+                    ..Default::default()
+                },
+                codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_VP8.to_owned(),
+                    clock_rate: 90000,
+                    channels: 0,
+                    sdp_fmtp_line: "".to_owned(),
+                    rtcp_feedback: vec![],
+                },
+                ..Default::default()
+            }],
+        )));
+        offerer
+            .add_track(Arc::clone(&other_track) as Arc<dyn TrackLocal>)
+            .await
+            .expect("add other track");
 
         // Answerer that RECEIVES the track and counts RTCP about it.
         let rtcp_count = Arc::new(AtomicU32::new(0));
@@ -420,9 +356,7 @@ fn test_rtcp_processing_webrtc2webrtc() {
                 connected_tx: ans_conn_tx,
                 rtcp_count: Arc::clone(&rtcp_count),
             }),
-            // The answerer only receives; no keyframe request can ever reach it, so it reads the
-            // reports about the stream it is receiving instead.
-            false,
+            true,
         )
         .await;
 
@@ -453,6 +387,7 @@ fn test_rtcp_processing_webrtc2webrtc() {
 
         // Stream RTP so the answerer keeps receiving and the offerer keeps emitting SRs.
         let stream_track = Arc::clone(&video_track);
+        let stream_other = Arc::clone(&other_track);
         runtime.spawn(Box::pin(async move {
             let mut ticker = interval(Duration::from_millis(20));
             for seq in 0u16..500 {
@@ -467,7 +402,10 @@ fn test_rtcp_processing_webrtc2webrtc() {
                     },
                     payload: bytes::Bytes::from(vec![0xAAu8; 100]),
                 };
+                let mut other = packet.clone();
+                other.header.ssrc = OTHER_SSRC;
                 let _ = stream_track.write_rtp(packet).await;
+                let _ = stream_other.write_rtp(other).await;
                 let _ = ticker.tick().await;
             }
         }));
@@ -477,9 +415,9 @@ fn test_rtcp_processing_webrtc2webrtc() {
         // the endpoint handler's sender-side RTCP surfacing.
         //
         // The answerer sends a Receiver Report alongside every PLI, so non-keyframe RTCP
-        // certainly reaches this chain. `not_a_keyframe_request` counts any that gets past the
-        // forwarder — the drop half of "PLI and FIR only", asserted against traffic known to be
-        // arriving rather than against the absence of events.
+        // certainly reaches this chain. `not_a_keyframe_request` counts any that gets through —
+        // the drop half of "PLI and FIR only", asserted against traffic known to be arriving
+        // rather than against the absence of events.
         let local_rtcp_count = Arc::new(AtomicU32::new(0));
         let not_a_keyframe_request = Arc::new(AtomicU32::new(0));
         {
@@ -490,11 +428,25 @@ fn test_rtcp_processing_webrtc2webrtc() {
                 while let Some(evt) = poll_track.poll().await {
                     if let TrackLocalEvent::OnRtcpPacket(packets) = evt {
                         for packet in &packets {
-                            if !is_keyframe_request(packet) {
+                            if !is_keyframe_request(packet.as_ref()) {
                                 not_a_keyframe_request.fetch_add(1, Ordering::SeqCst);
                             }
                         }
                         local_rtcp_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }));
+        }
+
+        // The other track was never asked for a keyframe, so nothing reaches it.
+        let other_rtcp_count = Arc::new(AtomicU32::new(0));
+        {
+            let other_rtcp_count = Arc::clone(&other_rtcp_count);
+            let poll_track = Arc::clone(&other_track);
+            runtime.spawn(Box::pin(async move {
+                while let Some(evt) = poll_track.poll().await {
+                    if let TrackLocalEvent::OnRtcpPacket(_) = evt {
+                        other_rtcp_count.fetch_add(1, Ordering::SeqCst);
                     }
                 }
             }));
@@ -528,7 +480,12 @@ fn test_rtcp_processing_webrtc2webrtc() {
         let leaked = not_a_keyframe_request.load(Ordering::SeqCst);
         assert_eq!(
             0, leaked,
-            "the forwarder passes PLI and FIR only, but let {leaked} other RTCP packet(s) through"
+            "only PLI and FIR reach the sender, but {leaked} other RTCP packet(s) got through"
+        );
+        let misrouted = other_rtcp_count.load(Ordering::SeqCst);
+        assert_eq!(
+            0, misrouted,
+            "the keyframe requests are about the first track, but {misrouted} reached the other"
         );
 
         offerer.close().await.ok();
