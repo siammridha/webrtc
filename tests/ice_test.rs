@@ -661,9 +661,15 @@ fn test_set_configuration_updates_turn_credentials_on_ice_restart() {
             gathering_tx,
         });
 
+        // Keeps the socket across the restart, so the existing allocation is refreshed.
+        let setting_engine = SettingEngineBuilder::new()
+            .with_discard_local_candidates_during_ice_restart(false)
+            .build();
+
         let pc = PeerConnectionBuilder::new()
             .with_configuration(config)
             .with_media_engine(media_engine)
+            .with_setting_engine(setting_engine)
             .with_handler(handler)
             .with_udp_addrs(vec!["127.0.0.1:0"])
             .build()

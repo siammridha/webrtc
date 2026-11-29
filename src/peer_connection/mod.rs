@@ -940,7 +940,7 @@ impl PeerConnectionRef {
 
     /// Marks that the next gathering pass must rebind the UDP sockets.
     ///
-    /// A no-op unless the application asked for it through
+    /// A no-op when the application turned off
     /// `SettingEngine::discard_local_candidates_during_ice_restart`, so a connection that keeps
     /// its transport across restarts pays nothing.
     #[inline]
