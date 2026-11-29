@@ -59,7 +59,7 @@
 //! # }
 //! ```
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use crate::media_stream::track_local::{TrackLocal, TrackLocalContext, TrackLocalEvent};
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
@@ -120,9 +120,8 @@ impl TrackLocalStaticSample {
 
     /// Packetizes and writes a media [`Sample`] on every SSRC the track sends on.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the track is not bound to a peer connection.
+    /// Until a peer connection binds the track the sample is dropped, as a browser's track
+    /// sends nothing before it is on a connection.
     pub async fn write_sample(&self, sample: &Sample) -> Result<()> {
         self.write_sample_with_extensions(sample, &[]).await
     }
@@ -134,9 +133,6 @@ impl TrackLocalStaticSample {
     ) -> Result<()> {
         let packets = {
             let mut streams = self.streams.lock().await;
-            if streams.is_empty() {
-                return Err(Error::ErrBindFailed);
-            }
             let mut packets = vec![];
             for stream in streams.values_mut() {
                 for _ in 0..sample.prev_dropped_packets {

@@ -35,15 +35,19 @@
 //!
 //! To attach RTP header extensions per packet, use
 //! [`write_rtp_with_extensions`](crate::media_stream::track_local::static_rtp::TrackLocalStaticRTP::write_rtp_with_extensions), which maps
-//! each extension URI onto the id negotiated for this track — and therefore requires the
-//! track to be bound to a peer connection first.
+//! each extension URI onto the id negotiated for this track.
+//!
+//! As a browser's track, it can be used before it is on a peer connection: writes are
+//! dropped until the connection binds it, and [`poll`](crate::media_stream::track_local::TrackLocal::poll)
+//! waits for it.
 
 use crate::error::{Error, Result};
 use crate::media_stream::Track;
 use crate::media_stream::track_local::{TrackLocal, TrackLocalContext, TrackLocalEvent};
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
-use crate::runtime::{Mutex, Receiver};
+use crate::runtime::{Mutex, Notify, Receiver};
 use bytes::BytesMut;
+use futures::future::{Either, select};
 use rtc::media_stream::{
     MediaStreamId, MediaStreamTrack, MediaStreamTrackId, MediaStreamTrackState,
     MediaTrackCapabilities, MediaTrackConstraints, MediaTrackSettings,
@@ -54,6 +58,7 @@ use rtc::shared::error::flatten_errs;
 use rtc::shared::marshal::{Marshal, MarshalSize};
 use rtc::{rtcp, rtp};
 use std::collections::HashMap;
+use std::pin::pin;
 
 /// TrackLocalStaticRTP  is a TrackLocal that has a pre-set codec and accepts RTP Packets.
 /// If you wish to send a media.Sample use TrackLocalStaticSample
@@ -63,6 +68,8 @@ pub struct TrackLocalStaticRTP {
     pub(crate) ctx: Mutex<Option<TrackLocalContext>>,
     /// Delivers RTCP feedback received about this sent track (set on bind).
     pub(crate) evt_rx: Mutex<Option<Receiver<TrackLocalEvent>>>,
+    /// Wakes `poll` on bind, unbind and stop.
+    changed: Notify,
 }
 
 impl TrackLocalStaticRTP {
@@ -72,6 +79,7 @@ impl TrackLocalStaticRTP {
             track: Mutex::new(track),
             ctx: Mutex::new(None),
             evt_rx: Mutex::new(None),
+            changed: Notify::new(),
         }
     }
 
@@ -129,7 +137,7 @@ impl TrackLocalStaticRTP {
                     }
                 }
             } else {
-                return Err(Error::ErrBindFailed);
+                return Ok(());
             }
         }
 
@@ -156,7 +164,7 @@ impl TrackLocalStaticRTP {
                 .await
                 .map_err(|e| Error::Other(format!("{:?}", e)))
         } else {
-            Err(Error::Other("track is not binding yet".to_string()))
+            Ok(())
         }
     }
 }
@@ -224,8 +232,8 @@ impl Track for TrackLocalStaticRTP {
     }
 
     async fn stop(&self) {
-        let mut track = self.track.lock().await;
-        track.stop();
+        self.track.lock().await.stop();
+        self.changed.notify_waiters();
     }
 
     async fn get_capabilities(&self) -> MediaTrackCapabilities {
@@ -269,11 +277,13 @@ impl TrackLocal for TrackLocalStaticRTP {
     async fn bind(&self, ctx: TrackLocalContext, evt_rx: Receiver<TrackLocalEvent>) {
         *self.ctx.lock().await = Some(ctx);
         *self.evt_rx.lock().await = Some(evt_rx);
+        self.changed.notify_waiters();
     }
 
     async fn unbind(&self) {
         *self.ctx.lock().await = None;
         *self.evt_rx.lock().await = None;
+        self.changed.notify_waiters();
     }
 
     async fn write_rtp(&self, packet: rtp::Packet) -> Result<()> {
@@ -295,15 +305,25 @@ impl TrackLocal for TrackLocalStaticRTP {
             .await
             .map_err(|e| Error::Other(format!("{:?}", e)))
         } else {
-            Err(Error::Other("track is not binding yet".to_string()))
+            Ok(())
         }
     }
 
     async fn poll(&self) -> Option<TrackLocalEvent> {
-        let mut guard = self.evt_rx.lock().await;
-        match guard.as_mut() {
-            Some(rx) => rx.recv().await,
-            None => None,
+        loop {
+            let changed = self.changed.listen();
+            if self.ready_state().await == MediaStreamTrackState::Ended {
+                return None;
+            }
+            let rx = self.evt_rx.lock().await.clone();
+            let Some(mut rx) = rx else {
+                changed.await;
+                continue;
+            };
+            match select(pin!(rx.recv()), pin!(changed)).await {
+                Either::Left((event, _)) => return event,
+                Either::Right(_) => {}
+            }
         }
     }
 }

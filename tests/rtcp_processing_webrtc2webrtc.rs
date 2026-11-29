@@ -13,6 +13,8 @@
 //!
 //! The receiver reads everything, through [`DeliverAllRtcp`].
 //!
+//! A second test checks that a track can be used before it is on a connection, as in a browser.
+//!
 //! Topology: two async webrtc peers. The offerer sends two VP8 tracks; the answerer receives
 //! them and asks for a keyframe on the first only. (See `examples/rtcp-processing` for the single-peer version.)
 
@@ -38,7 +40,9 @@ use rtc::rtp_transceiver::rtp_sender::{
     RtpCodecKind,
 };
 
+use webrtc::media_stream::Track;
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 use webrtc::media_stream::track_remote::TrackRemoteEvent;
 use webrtc::peer_connection::TrackEvent;
@@ -491,4 +495,146 @@ fn test_rtcp_processing_webrtc2webrtc() {
         offerer.close().await.ok();
         answerer.close().await.ok();
     });
+}
+
+/// As in a browser, a track can be used before it is on a connection: a write before then is
+/// dropped without an error, and a `poll` started then gets the keyframe requests once the
+/// track is added. It returns `None` once the track is stopped.
+#[test]
+fn a_track_can_be_used_before_it_is_on_a_connection() {
+    block_on(async {
+        let runtime = runtime();
+
+        let track = Arc::new(
+            TrackLocalStaticSample::new(
+                std::time::Instant::now(),
+                MediaStreamTrack::new(
+                    "early-stream".to_owned(),
+                    ASKED_TRACK_ID.to_owned(),
+                    "early-label".to_owned(),
+                    RtpCodecKind::Video,
+                    vec![RTCRtpEncodingParameters {
+                        codec: RTCRtpCodec {
+                            mime_type: MIME_TYPE_VP8.to_owned(),
+                            clock_rate: 90000,
+                            channels: 0,
+                            sdp_fmtp_line: "".to_owned(),
+                            rtcp_feedback: vec![],
+                        },
+                        ..Default::default()
+                    }],
+                ),
+            )
+            .expect("VP8 track"),
+        );
+        track
+            .write_sample(&sample())
+            .await
+            .expect("a write before the track is added is dropped, not an error");
+
+        let keyframe_requests = Arc::new(AtomicU32::new(0));
+        let (ended_tx, mut ended_rx) = channel::<()>(1);
+        {
+            let keyframe_requests = Arc::clone(&keyframe_requests);
+            let track = Arc::clone(&track);
+            runtime.spawn(Box::pin(async move {
+                while let Some(evt) = track.poll().await {
+                    if let TrackLocalEvent::OnRtcpPacket(_) = evt {
+                        keyframe_requests.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let _ = ended_tx.try_send(());
+            }));
+        }
+
+        let (off_gather_tx, mut off_gather_rx) = channel::<()>(1);
+        let (off_conn_tx, mut off_conn_rx) = channel::<()>(1);
+        let offerer = build_peer(
+            runtime.clone(),
+            Arc::new(OffererHandler {
+                gather_complete_tx: off_gather_tx,
+                connected_tx: off_conn_tx,
+            }),
+            false,
+        )
+        .await;
+        let (ans_gather_tx, mut ans_gather_rx) = channel::<()>(1);
+        let (ans_conn_tx, mut ans_conn_rx) = channel::<()>(1);
+        let answerer = build_peer(
+            runtime.clone(),
+            Arc::new(AnswererHandler {
+                runtime: runtime.clone(),
+                gather_complete_tx: ans_gather_tx,
+                connected_tx: ans_conn_tx,
+                rtcp_count: Arc::new(AtomicU32::new(0)),
+            }),
+            false,
+        )
+        .await;
+        offerer
+            .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+            .await
+            .expect("add track");
+
+        let offer = offerer.create_offer(None).await.unwrap();
+        offerer.set_local_description(offer).await.unwrap();
+        timeout(Duration::from_secs(5), off_gather_rx.recv())
+            .await
+            .expect("offerer gather");
+        answerer
+            .set_remote_description(offerer.local_description().await.unwrap())
+            .await
+            .unwrap();
+        let answer = answerer.create_answer(None).await.unwrap();
+        answerer.set_local_description(answer).await.unwrap();
+        timeout(Duration::from_secs(5), ans_gather_rx.recv())
+            .await
+            .expect("answerer gather");
+        offerer
+            .set_remote_description(answerer.local_description().await.unwrap())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), off_conn_rx.recv())
+            .await
+            .expect("offerer connect");
+        timeout(Duration::from_secs(5), ans_conn_rx.recv())
+            .await
+            .expect("answerer connect");
+
+        let stream_track = Arc::clone(&track);
+        runtime.spawn(Box::pin(async move {
+            let mut ticker = interval(Duration::from_millis(20));
+            for _ in 0..500 {
+                let _ = stream_track.write_sample(&sample()).await;
+                let _ = ticker.tick().await;
+            }
+        }));
+
+        let mut poll = interval(Duration::from_millis(100));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while keyframe_requests.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline
+        {
+            let _ = poll.tick().await;
+        }
+        assert!(
+            keyframe_requests.load(Ordering::SeqCst) >= 1,
+            "a poll started before the track was added never got a keyframe request"
+        );
+
+        track.stop().await;
+        timeout(Duration::from_secs(5), ended_rx.recv())
+            .await
+            .expect("poll should return None once the track is stopped");
+
+        offerer.close().await.ok();
+        answerer.close().await.ok();
+    });
+}
+
+fn sample() -> rtc::media::Sample {
+    rtc::media::Sample {
+        data: bytes::Bytes::from(vec![0xAAu8; 100]),
+        duration: Duration::from_millis(20),
+        ..rtc::media::Sample::new(std::time::Instant::now())
+    }
 }

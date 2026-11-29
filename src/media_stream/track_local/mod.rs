@@ -103,22 +103,17 @@ pub trait TrackLocal: Track {
 
     /// Writes an RTP packet to the track.
     ///
-    /// The packet passes through the interceptor chain before going out on the wire.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the track is not bound — writing before negotiation completes, or
-    /// after the peer connection has closed.
+    /// The packet passes through the interceptor chain before going out on the wire. Until a
+    /// peer connection binds the track, or after it unbinds it, the packet is dropped.
     async fn write_rtp(&self, packet: rtp::Packet) -> Result<()>;
 
-    /// Writes RTCP packets to the track.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the track is not bound; see [`write_rtp`](Self::write_rtp).
+    /// Writes RTCP packets to the track. Dropped while the track is not bound, as
+    /// [`write_rtp`](Self::write_rtp).
     async fn write_rtcp(&self, packets: Vec<Box<dyn rtcp::Packet>>) -> Result<()>;
 
     /// Polls for the next event on the local track (RTCP feedback from the remote peer).
-    /// Returns `None` once the track is unbound / the peer connection closes.
+    /// While the track is not bound it waits for a peer connection to bind it, so it can be
+    /// polled before the track is added. Returns `None` once the track is stopped or its peer
+    /// connection closes.
     async fn poll(&self) -> Option<TrackLocalEvent>;
 }
