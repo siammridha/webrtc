@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::RTCIceGatheringState;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
 use webrtc::runtime::{AsyncUdpSocket, Receiver, Sender, channel};
 
@@ -57,7 +58,7 @@ impl PeerConnectionEventHandler for Handler {
         let _ = self.state_tx.try_send(state);
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         let _ = self.track_tx.try_send(track);
     }
 

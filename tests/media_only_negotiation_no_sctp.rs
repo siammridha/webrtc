@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::track_remote::TrackRemoteEvent;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCIceGatheringState, RTCPeerConnectionState,
@@ -82,7 +83,7 @@ impl PeerConnectionEventHandler for AnswererHandler {
         self.unexpected_data_channels.fetch_add(1, Ordering::SeqCst);
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         let track_open_count = self.track_open_count.clone();
         let rtp_packets_received = self.rtp_packets_received.clone();
         self.runtime.spawn(Box::pin(async move {

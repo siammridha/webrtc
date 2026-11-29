@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use webrtc::media_stream::track_remote::TrackRemoteEvent;
 use webrtc::peer_connection::RTCIceGatheringState;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
 use webrtc::runtime::{Sender, channel};
 
@@ -69,7 +70,7 @@ impl PeerConnectionEventHandler for WebrtcHandler {
         let _ = self.state_tx.try_send(state);
     }
 
-    async fn on_track(&self, track: Arc<dyn webrtc::media_stream::track_remote::TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         let tx = self.packets_received_tx.clone();
         self.runtime.spawn(Box::pin(async move {
             while let Some(evt) = track.poll().await {

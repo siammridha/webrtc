@@ -22,7 +22,8 @@ use std::{fs, fs::OpenOptions, io::Write, str::FromStr};
 use webrtc::error::{Error, Result};
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::track_remote::TrackRemoteEvent;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
@@ -58,7 +59,7 @@ impl PeerConnectionEventHandler for TestHandler {
         }
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         // Send a PLI on an interval so that the publisher is pushing a keyframe every rtcpPLIInterval
         // This is a temporary fix until we implement incoming RTCP events, then we would push a PLI only when a viewer requests it
         let media_ssrc = *track.ssrcs().await.first().unwrap();

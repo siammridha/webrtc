@@ -45,7 +45,8 @@ use rtc::rtp_transceiver::rtp_sender::{
 
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::track_remote::TrackRemoteEvent;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
@@ -246,7 +247,7 @@ impl PeerConnectionEventHandler for AnswererHandler {
         }
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         // Read RTCP about the received stream. Without an interceptor marking it for the
         // application these OnRtcpPacket events never arrive (the interceptors consume it first).
         let rtcp_count = Arc::clone(&self.rtcp_count);

@@ -33,7 +33,8 @@ use rtc::rtp_transceiver::rtp_sender::{
 };
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::track_remote::TrackRemoteEvent;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::crypto;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
@@ -154,7 +155,7 @@ impl PeerConnectionEventHandler for AnswererHandler {
         }
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         // Every packet counted here was SRTP-decrypted by this endpoint's provider after being
         // SRTP-encrypted by the other's.
         let rtp_count = Arc::clone(&self.rtp_count);

@@ -10,14 +10,14 @@ use crate::data_channel::{DataChannelEvent, DataChannelImpl, RTCDataChannelId};
 use crate::media_stream::track_local::TrackLocalEvent;
 use crate::media_stream::track_remote::static_rtp::TrackRemoteStaticRTP;
 use crate::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
-use crate::peer_connection::PeerConnectionRef;
 use crate::peer_connection::transport::tcp_transport::RTCTcpTransport;
 use crate::peer_connection::transport::{
     MAX_GSO_BATCH_BYTES, MAX_GSO_SEGMENTS, MIN_GSO_RUN, SocketRecvResult, UDP_RECV_BUF_LEN,
     gro_recv_buf_len, is_retryable_socket_recv_error,
 };
+use crate::peer_connection::{PeerConnectionRef, TrackEvent};
 use crate::rtp_transceiver::rtp_receiver::RtpReceiverImpl;
-use crate::rtp_transceiver::{RtpReceiver, RtpTransceiverImpl};
+use crate::rtp_transceiver::{RtpReceiver, RtpTransceiver, RtpTransceiverImpl};
 use crate::runtime::{
     AsyncTcpStream, AsyncUdpSocket, EcnCodepoint, Receiver, RecvMeta, Sender, Transmit,
     TrySendError, channel,
@@ -1448,13 +1448,15 @@ where
                                     evt_rx,
                                 ));
 
-                            {
+                            let event = {
                                 let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
-                                rtp_transceivers.entry(id).or_insert_with(|| {
-                                    Arc::new(RtpTransceiverImpl::new(id, Arc::clone(&self.inner)))
-                                });
-
-                                let rtp_transceiver = rtp_transceivers.get(&id).unwrap();
+                                let rtp_transceiver =
+                                    Arc::clone(rtp_transceivers.entry(id).or_insert_with(|| {
+                                        Arc::new(RtpTransceiverImpl::new(
+                                            id,
+                                            Arc::clone(&self.inner),
+                                        ))
+                                    }));
 
                                 let receiver: Arc<dyn RtpReceiver> =
                                     Arc::new(RtpReceiverImpl::new(
@@ -1462,19 +1464,25 @@ where
                                         Arc::clone(&self.inner),
                                         Arc::clone(&track_remote),
                                     ));
-                                rtp_transceiver.set_receiver(Some(receiver)).await;
-                            }
+                                rtp_transceiver
+                                    .set_receiver(Some(Arc::clone(&receiver)))
+                                    .await;
+                                let transceiver: Arc<dyn RtpTransceiver> = rtp_transceiver;
+                                TrackEvent {
+                                    track: Arc::clone(&track_remote),
+                                    receiver,
+                                    transceiver,
+                                    stream_ids: init.stream_ids.clone(),
+                                }
+                            };
 
                             {
                                 let mut track_remotes =
                                     self.inner.track_remote_events_tx.lock().await;
                                 // Checked under the map's lock; see `end_event_streams`.
                                 if !self.inner.is_closing() {
-                                    track_remotes.insert(
-                                        track_id.clone(),
-                                        (evt_tx, Arc::clone(&track_remote)),
-                                    );
-                                    pending_on_track = Some(track_remote);
+                                    track_remotes.insert(track_id.clone(), (evt_tx, event.clone()));
+                                    pending_on_track = Some(event);
                                 }
                             }
                         }
@@ -1487,9 +1495,10 @@ where
                     .lock()
                     .await
                     .get(track_id)
-                    .map(|(evt_tx, track_remote)| (evt_tx.clone(), Arc::clone(track_remote)));
+                    .map(|(evt_tx, event)| (evt_tx.clone(), event.clone()));
 
-                if let Some((evt_tx, track_remote)) = track_remote_entry {
+                if let Some((evt_tx, event)) = track_remote_entry {
+                    let track_remote = &event.track;
                     // overflow: DROPS — four lifecycle sends. This is the *accepted residual*:
                     // the queue is shared with bulk RTP (`handle_rtc_message`), and since RTP
                     // has no upstream absorber it cannot be made never-drop the way the data
@@ -1504,7 +1513,7 @@ where
                                 self.inner.clone(),
                                 init.receiver_id,
                                 init.ssrc,
-                                &track_remote,
+                                track_remote,
                             )
                             .await;
                             (
@@ -1530,11 +1539,11 @@ where
                             evt_tx.try_send(TrackRemoteEvent::OnEnded),
                         ),
                         RTCTrackEvent::OnRemove(track_id) => {
-                            pending_on_remove_track = Some(Arc::clone(&track_remote));
+                            pending_on_remove_track = Some(Arc::clone(track_remote));
                             (track_id, "OnRemove", Ok(()))
                         }
                         RTCTrackEvent::OnAddBack(track_id) => {
-                            pending_on_track = Some(Arc::clone(&track_remote));
+                            pending_on_track = Some(event.clone());
                             (track_id, "OnAddBack", Ok(()))
                         }
                         RTCTrackEvent::OnMute(track_id) => (
@@ -1584,8 +1593,8 @@ where
                         .remove(&ended);
                 }
 
-                if let Some(track_remote) = pending_on_track {
-                    self.inner.handler.on_track(track_remote).await;
+                if let Some(event) = pending_on_track {
+                    self.inner.handler.on_track(event).await;
                 }
             }
             _ => {

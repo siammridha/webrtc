@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, io::Write, str::FromStr};
 use webrtc::error::Result;
-use webrtc::media_stream::track_remote::TrackRemote;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{
     MediaEngine, RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer,
     RTCPeerConnectionState, RTCSessionDescription, Registry, register_default_interceptors,
@@ -63,7 +63,7 @@ impl PeerConnectionEventHandler for TestHandler {
         }
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         let kind = track.kind().await;
         let codec_name = if kind == RtpCodecKind::Audio {
             "audio/opus"

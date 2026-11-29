@@ -21,8 +21,8 @@ use rtc::sansio::Protocol;
 use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::RTCIceGatheringState;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
 use webrtc::runtime::{Sender, channel};
 
@@ -55,7 +55,7 @@ impl PeerConnectionEventHandler for WebrtcHandler {
         let _ = self.state_tx.try_send(state);
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         let ssrcs = track.ssrcs().await;
         let codec_mime = if let Some(ssrc) = ssrcs.first().copied() {
             track.codec(ssrc).await.map(|codec| codec.mime_type)

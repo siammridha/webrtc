@@ -22,7 +22,8 @@ use rtc::rtp_transceiver::rtp_sender::{
 use webrtc::media_stream::Track;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::track_remote::TrackRemoteEvent;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCIceGatheringState, RTCPeerConnectionState,
@@ -76,7 +77,7 @@ impl PeerConnectionEventHandler for AnswererHandler {
         }
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         let video_count = self.video_packets_rx_count.clone();
         let audio_count = self.audio_packets_rx_count.clone();
         let kind = track.kind().await;

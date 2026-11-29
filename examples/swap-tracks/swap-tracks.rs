@@ -23,6 +23,7 @@ use std::{fs::OpenOptions, io::Write as IoWrite, str::FromStr, time::Duration};
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
@@ -86,7 +87,7 @@ impl PeerConnectionEventHandler for SwapTracksHandler {
         }
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         let shared = self.shared.clone();
         let runtime = self.runtime.clone();
 

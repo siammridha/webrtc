@@ -22,7 +22,8 @@ use std::fs::File;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, fs::OpenOptions, io::Write as IoWrite, str::FromStr};
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::track_remote::TrackRemoteEvent;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
@@ -87,7 +88,7 @@ impl PeerConnectionEventHandler for Handler {
         }
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         let Some(media_ssrc) = track.ssrcs().await.first().copied() else {
             eprintln!("track exposed no SSRCs");
             return;

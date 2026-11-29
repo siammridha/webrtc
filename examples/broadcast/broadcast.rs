@@ -20,7 +20,8 @@ use std::{fs::OpenOptions, io::Write, str::FromStr};
 use webrtc::error::Result as WebRtcResult;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::track_remote::TrackRemoteEvent;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
@@ -59,7 +60,7 @@ impl PeerConnectionEventHandler for BroadcastHandler {
         }
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         let media_ssrc = *track.ssrcs().await.first().unwrap();
         let codec = track.codec(media_ssrc).await.unwrap().clone();
         println!(

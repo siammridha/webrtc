@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use webrtc::data_channel::{DataChannelEvent, RTCDataChannelInit};
 use webrtc::media_stream::track_local::{TrackLocal, static_rtp::TrackLocalStaticRTP};
-use webrtc::media_stream::track_remote::TrackRemote;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::transport::{DtlsTransport, IceTransport, SctpTransport};
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
@@ -59,7 +59,7 @@ impl PeerConnectionEventHandler for Handler {
         }
     }
 
-    async fn on_track(&self, _track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, _event: TrackEvent) {
         if let Some(track_tx) = &self.track_tx {
             let _ = track_tx.try_send(());
         }

@@ -22,7 +22,8 @@ use std::sync::Arc;
 use std::{fs, fs::OpenOptions, io::Write as IoWrite, str::FromStr};
 use webrtc::error::Result as WebRtcResult;
 use webrtc::media_stream::track_local::TrackLocal;
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::track_remote::TrackRemoteEvent;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
@@ -77,7 +78,7 @@ impl PeerConnectionEventHandler for Handler {
         }
     }
 
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         println!("Track has started");
 
         // Forward RTP to the output track matching each packet's rid.

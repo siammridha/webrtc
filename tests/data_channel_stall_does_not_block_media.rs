@@ -29,7 +29,8 @@ use rtc::rtp_transceiver::rtp_sender::{
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::track_remote::TrackRemoteEvent;
+use webrtc::peer_connection::TrackEvent;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
@@ -97,7 +98,7 @@ impl PeerConnectionEventHandler for MixedReceiverHandler {
         self.dc_seen.store(true, Ordering::Release);
         // and then nothing: this consumer never calls `poll()`.
     }
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+    async fn on_track(&self, TrackEvent { track, .. }: TrackEvent) {
         let rtp_seen = self.rtp_seen.clone();
         self.runtime.spawn(Box::pin(async move {
             while let Some(evt) = track.poll().await {

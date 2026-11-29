@@ -99,7 +99,7 @@ pub use rtc::interceptor::Registry;
 pub use rtc::crypto;
 pub use rtc::dtls::cipher_suite::CipherSuiteId;
 pub use rtc::dtls::extension::extension_use_srtp::SrtpProtectionProfile;
-use rtc::media_stream::MediaStreamTrackId;
+use rtc::media_stream::{MediaStreamId, MediaStreamTrackId};
 pub use rtc::peer_connection::{
     RTCPeerConnection,
     certificate::RTCCertificate,
@@ -122,6 +122,19 @@ pub use rtc::peer_connection::{
         RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceParameters, RTCIceProtocol,
     },
 };
+
+/// A remote track with its receiver, transceiver and streams, as a browser's `RTCTrackEvent`.
+#[derive(Clone)]
+pub struct TrackEvent {
+    /// The track received.
+    pub track: Arc<dyn TrackRemote>,
+    /// The receiver the track arrives on.
+    pub receiver: Arc<dyn RtpReceiver>,
+    /// The transceiver that receiver belongs to.
+    pub transceiver: Arc<dyn RtpTransceiver>,
+    /// The ids of the streams the track belongs to (the SDP's `msid`).
+    pub stream_ids: Vec<MediaStreamId>,
+}
 
 /// Trait for handling peer connection events asynchronously
 ///
@@ -173,7 +186,7 @@ pub trait PeerConnectionEventHandler: Send + Sync + 'static {
     /// Called when a remote track is received, and again with the same track when the remote
     /// peer sends on its line after an [`on_remove_track`](Self::on_remove_track). The track
     /// added back stays muted until its first packet.
-    async fn on_track(&self, _track: Arc<dyn TrackRemote>) {}
+    async fn on_track(&self, _event: TrackEvent) {}
 
     /// Called when the remote peer stops sending on a track's line, by direction or by stopping
     /// it: a browser's `removetrack` on the track's streams. The track is muted, not ended.
@@ -805,7 +818,7 @@ pub(crate) struct PeerConnectionRef {
     /// Channels for incoming track remote events
     #[allow(clippy::type_complexity)]
     pub(crate) track_remote_events_tx:
-        Mutex<HashMap<MediaStreamTrackId, (Sender<TrackRemoteEvent>, Arc<dyn TrackRemote>)>>,
+        Mutex<HashMap<MediaStreamTrackId, (Sender<TrackRemoteEvent>, TrackEvent)>>,
     /// Channels for delivering RTCP feedback to local (sent) tracks, keyed by track id.
     pub(crate) track_local_events_tx: Mutex<HashMap<MediaStreamTrackId, Sender<TrackLocalEvent>>>,
     /// Set while the driver is holding data-channel events the application's queue had no room
