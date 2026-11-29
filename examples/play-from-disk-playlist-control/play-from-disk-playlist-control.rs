@@ -15,7 +15,6 @@ use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::state::RTCSignalingState;
 use rtc::peer_connection::transport::RTCDtlsRole;
-use rtc::rtp_transceiver::PayloadType;
 use rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
@@ -32,14 +31,12 @@ use std::time::Duration;
 use std::time::Instant;
 use std::{fs::OpenOptions, io::Write};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
-use webrtc::media_stream::Track;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
 };
-use webrtc::rtp_transceiver::RtpSender;
 use webrtc::runtime::{Notify, Runtime, Sender, channel};
 
 #[path = "../common/mod.rs"]
@@ -529,7 +526,7 @@ async fn handle_whep_connection(
             }],
         ),
     )?);
-    let audio_sender = peer_connection
+    peer_connection
         .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal>)
         .await?;
 
@@ -572,7 +569,6 @@ async fn handle_whep_connection(
     let stream_done_tx = done_tx.clone();
     let stream_connected = Arc::clone(&connected);
     let stream_signaling_stable = Arc::clone(&signaling_stable);
-    let payload_type = negotiated_payload_type(&audio_sender).await?;
     runtime.spawn(Box::pin(async move {
         while !(stream_connected.load(Ordering::SeqCst)
             && stream_signaling_stable.load(Ordering::SeqCst))
@@ -581,7 +577,6 @@ async fn handle_whep_connection(
         }
         if let Err(err) = stream_playlist_audio(
             stream_track,
-            payload_type,
             stream_tracks,
             stream_channel,
             stream_current_track,
@@ -635,33 +630,13 @@ async fn run_playlist_data_channel(
     }
 }
 
-// Resolve the payload type negotiated for the sender's (single) codec. write_sample stamps
-// this on every packet, and rtc's write_rtp requires it to match a negotiated sender codec.
-async fn negotiated_payload_type(sender: &Arc<dyn RtpSender>) -> Result<PayloadType> {
-    sender
-        .get_parameters()
-        .await?
-        .rtp_parameters
-        .codecs
-        .first()
-        .map(|codec| codec.payload_type)
-        .ok_or_else(|| anyhow::anyhow!("sender has no negotiated codec"))
-}
-
 async fn stream_playlist_audio(
     audio_track: Arc<TrackLocalStaticSample>,
-    payload_type: PayloadType,
     tracks: Arc<Vec<OggTrack>>,
     playlist_channel: Arc<dyn DataChannel>,
     current_track: Arc<AtomicI32>,
     switch_track: Arc<AtomicI32>,
 ) -> Result<()> {
-    let ssrc = *audio_track
-        .ssrcs()
-        .await
-        .first()
-        .ok_or(webrtc::error::Error::ErrSenderWithNoSSRCs)?;
-
     let mut page_idx = 0usize;
     loop {
         let track_idx =
@@ -680,7 +655,7 @@ async fn stream_playlist_audio(
 
         let page = &track.pages[page_idx];
         audio_track
-            .sample_writer(ssrc, payload_type)
+            .sample_writer()
             .write_sample(&Sample {
                 data: page.payload.clone().into(),
                 duration: page.duration,

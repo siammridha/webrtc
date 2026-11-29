@@ -49,7 +49,7 @@ use rtc::media_stream::{
     MediaTrackCapabilities, MediaTrackConstraints, MediaTrackSettings,
 };
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpEncodingParameters, RtpCodecKind};
-use rtc::rtp_transceiver::{RtpStreamId, SSRC};
+use rtc::rtp_transceiver::{RTCRtpSenderId, RtpStreamId, SSRC};
 use rtc::shared::error::flatten_errs;
 use rtc::shared::marshal::{Marshal, MarshalSize};
 use rtc::{rtcp, rtp};
@@ -78,8 +78,18 @@ impl TrackLocalStaticRTP {
     /// Writes an RTP packet to the track with the specified header extensions.
     pub async fn write_rtp_with_extensions(
         &self,
+        pkt: rtp::Packet,
+        extensions: &[rtp::extension::HeaderExtension],
+    ) -> Result<()> {
+        self.send_with_extensions(pkt, extensions, PeerConnectionDriverEvent::SenderRtp)
+            .await
+    }
+
+    pub(crate) async fn send_with_extensions(
+        &self,
         mut pkt: rtp::Packet,
         extensions: &[rtp::extension::HeaderExtension],
+        event: fn(RTCRtpSenderId, rtp::Packet) -> PeerConnectionDriverEvent,
     ) -> Result<()> {
         let mut write_errs = vec![];
 
@@ -123,11 +133,31 @@ impl TrackLocalStaticRTP {
             }
         }
 
-        if let Err(err) = self.write_rtp(pkt).await {
+        if let Err(err) = self.send(pkt, event).await {
             write_errs.push(err);
         }
 
         flatten_errs(write_errs)
+    }
+
+    async fn send(
+        &self,
+        packet: rtp::Packet,
+        event: fn(RTCRtpSenderId, rtp::Packet) -> PeerConnectionDriverEvent,
+    ) -> Result<()> {
+        let ctx_opt = self.ctx.lock().await;
+        if let Some(ctx) = &*ctx_opt {
+            let tx = ctx.driver_event_tx.clone();
+            let rtp_sender_id = ctx.rtp_sender_id;
+            drop(ctx_opt);
+            // overflow: awaited — producer is the application in `write_rtp`. Blocking
+            // the sender is the outbound back-pressure mechanism, not a failure mode.
+            tx.send(event(rtp_sender_id, packet))
+                .await
+                .map_err(|e| Error::Other(format!("{:?}", e)))
+        } else {
+            Err(Error::Other("track is not binding yet".to_string()))
+        }
     }
 }
 
@@ -247,19 +277,8 @@ impl TrackLocal for TrackLocalStaticRTP {
     }
 
     async fn write_rtp(&self, packet: rtp::Packet) -> Result<()> {
-        let ctx_opt = self.ctx.lock().await;
-        if let Some(ctx) = &*ctx_opt {
-            let tx = ctx.driver_event_tx.clone();
-            let rtp_sender_id = ctx.rtp_sender_id;
-            drop(ctx_opt);
-            // overflow: awaited — producer is the application in `write_rtp`. Blocking
-            // the sender is the outbound back-pressure mechanism, not a failure mode.
-            tx.send(PeerConnectionDriverEvent::SenderRtp(rtp_sender_id, packet))
-                .await
-                .map_err(|e| Error::Other(format!("{:?}", e)))
-        } else {
-            Err(Error::Other("track is not binding yet".to_string()))
-        }
+        self.send(packet, PeerConnectionDriverEvent::SenderRtp)
+            .await
     }
 
     async fn write_rtcp(&self, packets: Vec<Box<dyn rtcp::Packet>>) -> Result<()> {

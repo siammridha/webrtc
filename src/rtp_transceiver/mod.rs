@@ -280,6 +280,7 @@ impl RtpTransceiverImpl {
                     TrackLocalContext {
                         rtp_sender_id: self.id.into(),
                         rtp_parameters: params.rtp_parameters,
+                        encodings: params.encodings,
                         driver_event_tx: pc.driver_event_tx.clone(),
                     },
                     evt_rx,

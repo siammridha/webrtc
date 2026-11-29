@@ -39,11 +39,11 @@ use rtc::peer_connection::configuration::interceptor_registry::{
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_VP8, MediaEngine};
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceServer;
+use rtc::rtp_transceiver::SSRC;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,
 };
-use rtc::rtp_transceiver::{PayloadType, SSRC};
 use std::io::{Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
@@ -55,15 +55,12 @@ use std::{
     io::{BufReader, Write as IoWrite},
     str::FromStr,
 };
-use webrtc::error::Error;
-use webrtc::media_stream::Track;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
 };
-use webrtc::rtp_transceiver::RtpSender;
 use webrtc::runtime::{Sender, channel};
 
 #[path = "../common/mod.rs"]
@@ -325,7 +322,7 @@ async fn async_main() -> Result<()> {
             }],
         ),
     )?);
-    let sender = peer_connection
+    peer_connection
         .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal>)
         .await?;
 
@@ -369,10 +366,9 @@ async fn async_main() -> Result<()> {
     connected_rx.recv().await;
     println!("Connected! Starting media stream.");
 
-    let payload_type = negotiated_payload_type(&sender).await?;
     let (video_done_tx, mut video_done_rx) = channel::<()>(1);
     runtime.spawn(Box::pin(async move {
-        if let Err(err) = stream_video(video_dir, video_track, payload_type, target_bitrate).await {
+        if let Err(err) = stream_video(video_dir, video_track, target_bitrate).await {
             eprintln!("video streaming error: {err}");
         }
         let _ = video_done_tx.try_send(());
@@ -391,17 +387,6 @@ async fn async_main() -> Result<()> {
 }
 
 // ── Streaming ─────────────────────────────────────────────────────────────────
-
-async fn negotiated_payload_type(sender: &Arc<dyn RtpSender>) -> Result<PayloadType> {
-    sender
-        .get_parameters()
-        .await?
-        .rtp_parameters
-        .codecs
-        .first()
-        .map(|codec| codec.payload_type)
-        .ok_or_else(|| anyhow::anyhow!("sender has no negotiated codec"))
-}
 
 /// Opens one rendition, positioned past the IVF file header so `reset_reader` can use it directly.
 fn open_rendition(video_dir: &str, file_name: &str) -> Result<BufReader<File>> {
@@ -458,17 +443,10 @@ fn switch_quality_level(
 async fn stream_video(
     video_dir: String,
     video_track: Arc<TrackLocalStaticSample>,
-    payload_type: PayloadType,
     target_bitrate: Arc<AtomicU64>,
 ) -> Result<()> {
     let mut current_quality = 0usize;
     println!("starting with {}", QUALITY_LEVELS[current_quality].0);
-
-    let ssrc = *video_track
-        .ssrcs()
-        .await
-        .first()
-        .ok_or(Error::ErrSenderWithNoSSRCs)?;
 
     // The header comes from the first rendition; all three are encoded from the same source, so
     // they share a timebase.
@@ -532,7 +510,7 @@ async fn stream_video(
         current_timestamp = frame_header.timestamp;
 
         video_track
-            .sample_writer(ssrc, payload_type)
+            .sample_writer()
             .write_sample(&Sample {
                 data: frame.freeze(),
                 duration: frame_duration,

@@ -12,29 +12,24 @@
 //!
 //! # Examples
 //!
-//! A track is built from a [`MediaStreamTrack`] describing the stream ids, kind, and one
-//! encoding per SSRC. Construction fails if a codec has no packetizer (see
+//! A track is built from a [`MediaStreamTrack`] describing the stream ids, kind, and the codec
+//! of each encoding. The peer connection picks each encoding's SSRC when the track is added, as a
+//! browser does. Construction fails if a codec has no packetizer (see
 //! [`TrackLocalStaticSample::new`](crate::media_stream::track_local::static_sample::TrackLocalStaticSample::new)):
 //!
 //! ```no_run
 //! use rtc::media_stream::MediaStreamTrack;
-//! use rtc::rtp_transceiver::rtp_sender::{
-//!     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
-//! };
+//! use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpEncodingParameters, RtpCodecKind};
 //! use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 //! use std::time::Instant;
 //!
-//! # fn example(video_codec: RTCRtpCodec, ssrc: u32) -> Result<(), Box<dyn std::error::Error>> {
+//! # fn example(video_codec: RTCRtpCodec) -> Result<(), Box<dyn std::error::Error>> {
 //! let track = TrackLocalStaticSample::new(Instant::now(), MediaStreamTrack::new( // Exemption: usage in #doctest code
 //!     "stream-id".to_owned(),
 //!     "track-id".to_owned(),
 //!     "track-label".to_owned(),
 //!     RtpCodecKind::Video,
 //!     vec![RTCRtpEncodingParameters {
-//!         rtp_coding_parameters: RTCRtpCodingParameters {
-//!             ssrc: Some(ssrc),
-//!             ..Default::default()
-//!         },
 //!         codec: video_codec,
 //!         ..Default::default()
 //!     }],
@@ -44,11 +39,12 @@
 //! # }
 //! ```
 //!
-//! Write samples either directly with
+//! Once the track is added to a peer connection, write samples either directly with
 //! [`write_sample`](crate::media_stream::track_local::static_sample::TrackLocalStaticSample::write_sample), or through
 //! [`sample_writer`](crate::media_stream::track_local::static_sample::TrackLocalStaticSample::sample_writer), which returns a
 //! [`SampleWriter`](crate::media_stream::track_local::static_sample::SampleWriter) builder for attaching per-packet RTP header extensions such as audio
-//! level or video orientation:
+//! level or video orientation. Each sample goes out on every SSRC the track sends on, with the
+//! payload type agreed for its codec:
 //!
 //! ```no_run
 //! use rtc::media::Sample;
@@ -56,14 +52,9 @@
 //!
 //! # async fn example(
 //! #     track: &TrackLocalStaticSample,
-//! #     ssrc: u32,
-//! #     payload_type: u8,
 //! #     sample: &Sample,
 //! # ) -> Result<(), Box<dyn std::error::Error>> {
-//! track
-//!     .sample_writer(ssrc, payload_type)
-//!     .write_sample(sample)
-//!     .await?;
+//! track.sample_writer().write_sample(sample).await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -71,6 +62,7 @@
 use crate::error::{Error, Result};
 use crate::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use crate::media_stream::track_local::{TrackLocal, TrackLocalContext, TrackLocalEvent};
+use crate::peer_connection::driver::PeerConnectionDriverEvent;
 use crate::runtime::Receiver;
 use rtc::media::Sample;
 use rtc::media_stream::{
@@ -80,7 +72,7 @@ use rtc::media_stream::{
 use rtc::rtp::packetizer::Packetizer;
 use rtc::rtp::sequence::Sequencer;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpEncodingParameters, RtpCodecKind};
-use rtc::rtp_transceiver::{PayloadType, RtpStreamId, SSRC};
+use rtc::rtp_transceiver::{RtpStreamId, SSRC};
 use rtc::shared::error::flatten_errs;
 use rtc::{rtcp, rtp};
 use std::collections::HashMap;
@@ -88,90 +80,90 @@ use std::time::Instant;
 
 const RTP_OUTBOUND_MTU: usize = 1200;
 
-/// TrackLocalStaticRTP  is a TrackLocal that has a pre-set codec and accepts RTP Packets.
-/// If you wish to send a media.Sample use TrackLocalStaticSample
+/// A [`TrackLocal`] that has a pre-set codec and accepts media samples. If you wish to send
+/// RTP packets use [`TrackLocalStaticRTP`].
 #[derive(Clone)]
 pub struct TrackLocalStaticSample {
     rtp_track: TrackLocalStaticRTP,
-    packetizers: HashMap<SSRC, Mutex<Box<dyn Packetizer>>>,
-    sequencers: HashMap<SSRC, Box<dyn Sequencer>>,
+    now: Instant,
+    streams: Mutex<HashMap<SSRC, Stream>>,
+}
+
+struct Stream {
+    packetizer: Box<dyn Packetizer>,
+    sequencer: Box<dyn Sequencer>,
+    clock_rate: f64,
 }
 
 impl TrackLocalStaticSample {
     /// Creates a new `TrackLocalStaticSample` with the given [`MediaStreamTrack`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an encoding's codec has no packetizer.
     pub fn new(now: Instant, track: MediaStreamTrack) -> Result<Self> {
-        let (mut packetizers, mut sequencers) = (HashMap::new(), HashMap::new());
-        for ssrc in track.ssrcs() {
-            if let Some(codec) = track.codec(ssrc) {
-                let payloader = codec.payloader()?;
-                let sequencer: Box<dyn Sequencer> = Box::new(rtp::sequence::new_random_sequencer());
-                let packetizer: Mutex<Box<dyn Packetizer>> =
-                    Mutex::new(Box::new(rtp::packetizer::new_packetizer(
-                        now,
-                        RTP_OUTBOUND_MTU,
-                        0, // Value is handled when writing
-                        ssrc,
-                        payloader,
-                        sequencer.clone(),
-                        codec.clock_rate,
-                    )));
-                packetizers.insert(ssrc, packetizer);
-                sequencers.insert(ssrc, sequencer);
-            }
+        for coding in track.codings() {
+            coding.codec.payloader()?;
         }
 
         Ok(Self {
             rtp_track: TrackLocalStaticRTP::new(track),
-            packetizers,
-            sequencers,
+            now,
+            streams: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Creates a new [`SampleWriter`] for writing media samples to the specified SSRC and PayloadType.
-    pub fn sample_writer(&self, ssrc: SSRC, payload_type: PayloadType) -> SampleWriter<'_> {
-        SampleWriter::new(self, ssrc, payload_type)
+    /// Creates a new [`SampleWriter`] for writing media samples with RTP header extensions.
+    pub fn sample_writer(&self) -> SampleWriter<'_> {
+        SampleWriter::new(self)
     }
 
-    /// Packetizes and writes a media [`Sample`] to the track with the specified SSRC, PayloadType and header extensions.
-    pub async fn write_sample(
+    /// Packetizes and writes a media [`Sample`] on every SSRC the track sends on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the track is not bound to a peer connection.
+    pub async fn write_sample(&self, sample: &Sample) -> Result<()> {
+        self.write_sample_with_extensions(sample, &[]).await
+    }
+
+    async fn write_sample_with_extensions(
         &self,
-        ssrc: SSRC,
-        payload_type: PayloadType,
         sample: &Sample,
         extensions: &[rtp::extension::HeaderExtension],
     ) -> Result<()> {
-        // skip packets by the number of previously dropped packets
-        if let Some(sequencer) = self.sequencers.get(&ssrc) {
-            for _ in 0..sample.prev_dropped_packets {
-                sequencer.next_sequence_number();
+        let packets = {
+            let mut streams = self.streams.lock().await;
+            if streams.is_empty() {
+                return Err(Error::ErrBindFailed);
             }
-        }
-
-        let clock_rate = if let Some(codec) = self.codec(ssrc).await {
-            codec.clock_rate as f64
-        } else {
-            return Err(Error::CodecNotFound);
-        };
-
-        let packets = if let Some(packetizer) = self.packetizers.get(&ssrc) {
-            let mut packetizer = packetizer.lock().await;
-            let samples = (sample.duration.as_secs_f64() * clock_rate) as u32;
-            if sample.prev_dropped_packets > 0 {
-                packetizer.skip_samples(samples * sample.prev_dropped_packets as u32);
+            let mut packets = vec![];
+            for stream in streams.values_mut() {
+                for _ in 0..sample.prev_dropped_packets {
+                    stream.sequencer.next_sequence_number();
+                }
+                let samples = (sample.duration.as_secs_f64() * stream.clock_rate) as u32;
+                if sample.prev_dropped_packets > 0 {
+                    stream
+                        .packetizer
+                        .skip_samples(samples * sample.prev_dropped_packets as u32);
+                }
+                // The sample's own instant: when the frame was generated, which is what the
+                // absolute-send-time extension should carry — not when this task got round to it.
+                packets.extend(stream.packetizer.packetize(
+                    sample.timestamp,
+                    &sample.data,
+                    samples,
+                )?);
             }
-            // The sample's own instant: when the frame was generated, which is what the
-            // absolute-send-time extension should carry — not when this task got round to it.
-            packetizer.packetize(sample.timestamp, &sample.data, samples)?
-        } else {
-            vec![]
+            packets
         };
 
         let mut write_errs = vec![];
-        for mut pkt in packets {
-            pkt.header.payload_type = payload_type;
+        for pkt in packets {
             if let Err(err) = self
                 .rtp_track
-                .write_rtp_with_extensions(pkt, extensions)
+                .send_with_extensions(pkt, extensions, PeerConnectionDriverEvent::SenderSample)
                 .await
             {
                 write_errs.push(err);
@@ -268,10 +260,39 @@ impl TrackLocal for TrackLocalStaticSample {
     }
 
     async fn bind(&self, ctx: TrackLocalContext, evt_rx: Receiver<TrackLocalEvent>) {
+        let mut streams = HashMap::new();
+        for encoding in &ctx.encodings {
+            let (Some(ssrc), Ok(payloader)) = (
+                encoding.rtp_coding_parameters.ssrc,
+                encoding.codec.payloader(),
+            ) else {
+                continue;
+            };
+            let sequencer: Box<dyn Sequencer> = Box::new(rtp::sequence::new_random_sequencer());
+            let packetizer = Box::new(rtp::packetizer::new_packetizer(
+                self.now,
+                RTP_OUTBOUND_MTU,
+                0, // Value is handled when writing
+                ssrc,
+                payloader,
+                sequencer.clone(),
+                encoding.codec.clock_rate,
+            ));
+            streams.insert(
+                ssrc,
+                Stream {
+                    packetizer,
+                    sequencer,
+                    clock_rate: encoding.codec.clock_rate as f64,
+                },
+            );
+        }
+        *self.streams.lock().await = streams;
         self.rtp_track.bind(ctx, evt_rx).await;
     }
 
     async fn unbind(&self) {
+        self.streams.lock().await.clear();
         self.rtp_track.unbind().await;
     }
 
@@ -295,27 +316,18 @@ mod sample_writer {
     use rtc::rtp::extension::HeaderExtension;
     use rtc::rtp::extension::audio_level_extension::AudioLevelExtension;
     use rtc::rtp::extension::video_orientation_extension::VideoOrientationExtension;
-    use rtc::rtp_transceiver::{PayloadType, SSRC};
 
     /// Helper for writing Samples via [`TrackLocalStaticSample`] that carry extra RTP data.
     ///
     /// Created via [`TrackLocalStaticSample::sample_writer`].
     pub struct SampleWriter<'track> {
-        ssrc: SSRC,
-        payload_type: PayloadType,
         track: &'track TrackLocalStaticSample,
         extensions: Vec<HeaderExtension>,
     }
 
     impl<'track> SampleWriter<'track> {
-        pub(super) fn new(
-            track: &'track TrackLocalStaticSample,
-            ssrc: SSRC,
-            payload_type: PayloadType,
-        ) -> Self {
+        pub(super) fn new(track: &'track TrackLocalStaticSample) -> Self {
             Self {
-                ssrc,
-                payload_type,
                 track,
                 extensions: vec![],
             }
@@ -350,7 +362,7 @@ mod sample_writer {
         /// them.
         pub async fn write_sample(self, sample: &Sample) -> Result<()> {
             self.track
-                .write_sample(self.ssrc, self.payload_type, sample, &self.extensions)
+                .write_sample_with_extensions(sample, &self.extensions)
                 .await
         }
     }

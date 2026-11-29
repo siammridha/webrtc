@@ -14,7 +14,6 @@ use rtc::peer_connection::configuration::media_engine::{
 };
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceServer;
-use rtc::rtp_transceiver::PayloadType;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RtpCodecKind};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
@@ -28,15 +27,12 @@ use std::{
     io::{BufReader, Write},
     str::FromStr,
 };
-use webrtc::error::Error;
-use webrtc::media_stream::Track;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
 };
-use webrtc::rtp_transceiver::RtpSender;
 use webrtc::runtime::{Sender, channel};
 
 #[path = "../common/mod.rs"]
@@ -239,62 +235,60 @@ async fn async_main() -> Result<()> {
         .await?;
 
     // Add video track
-    let video_track: Option<(Arc<TrackLocalStaticSample>, Arc<dyn RtpSender>)> =
-        if video_file.is_some() {
-            let ssrc = rand::random::<u32>();
-            let track: Arc<TrackLocalStaticSample> = Arc::new(TrackLocalStaticSample::new(
-                Instant::now(),
-                MediaStreamTrack::new(
-                    format!("webrtc-rs-stream-id-{}", RtpCodecKind::Video),
-                    format!("webrtc-rs-track-id-{}", RtpCodecKind::Video),
-                    format!("webrtc-rs-track-label-{}", RtpCodecKind::Video),
-                    RtpCodecKind::Video,
-                    vec![RTCRtpEncodingParameters {
-                        rtp_coding_parameters: RTCRtpCodingParameters {
-                            ssrc: Some(ssrc),
-                            ..Default::default()
-                        },
-                        codec: video_codec.rtp_codec.clone(),
+    let video_track: Option<Arc<TrackLocalStaticSample>> = if video_file.is_some() {
+        let ssrc = rand::random::<u32>();
+        let track: Arc<TrackLocalStaticSample> = Arc::new(TrackLocalStaticSample::new(
+            Instant::now(),
+            MediaStreamTrack::new(
+                format!("webrtc-rs-stream-id-{}", RtpCodecKind::Video),
+                format!("webrtc-rs-track-id-{}", RtpCodecKind::Video),
+                format!("webrtc-rs-track-label-{}", RtpCodecKind::Video),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(ssrc),
                         ..Default::default()
-                    }],
-                ),
-            )?);
-            let sender = peer_connection
-                .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
-                .await?;
-            Some((track, sender))
-        } else {
-            None
-        };
+                    },
+                    codec: video_codec.rtp_codec.clone(),
+                    ..Default::default()
+                }],
+            ),
+        )?);
+        peer_connection
+            .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+            .await?;
+        Some(track)
+    } else {
+        None
+    };
 
     // Add audio track
-    let audio_track: Option<(Arc<TrackLocalStaticSample>, Arc<dyn RtpSender>)> =
-        if audio_file.is_some() {
-            let ssrc = rand::random::<u32>();
-            let track: Arc<TrackLocalStaticSample> = Arc::new(TrackLocalStaticSample::new(
-                Instant::now(),
-                MediaStreamTrack::new(
-                    format!("webrtc-rs-stream-id-{}", RtpCodecKind::Audio),
-                    format!("webrtc-rs-track-id-{}", RtpCodecKind::Audio),
-                    format!("webrtc-rs-track-label-{}", RtpCodecKind::Audio),
-                    RtpCodecKind::Audio,
-                    vec![RTCRtpEncodingParameters {
-                        rtp_coding_parameters: RTCRtpCodingParameters {
-                            ssrc: Some(ssrc),
-                            ..Default::default()
-                        },
-                        codec: audio_codec.rtp_codec.clone(),
+    let audio_track: Option<Arc<TrackLocalStaticSample>> = if audio_file.is_some() {
+        let ssrc = rand::random::<u32>();
+        let track: Arc<TrackLocalStaticSample> = Arc::new(TrackLocalStaticSample::new(
+            Instant::now(),
+            MediaStreamTrack::new(
+                format!("webrtc-rs-stream-id-{}", RtpCodecKind::Audio),
+                format!("webrtc-rs-track-id-{}", RtpCodecKind::Audio),
+                format!("webrtc-rs-track-label-{}", RtpCodecKind::Audio),
+                RtpCodecKind::Audio,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(ssrc),
                         ..Default::default()
-                    }],
-                ),
-            )?);
-            let sender = peer_connection
-                .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
-                .await?;
-            Some((track, sender))
-        } else {
-            None
-        };
+                    },
+                    codec: audio_codec.rtp_codec.clone(),
+                    ..Default::default()
+                }],
+            ),
+        )?);
+        peer_connection
+            .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+            .await?;
+        Some(track)
+    } else {
+        None
+    };
 
     // Wait for the offer to be pasted
     print!("Paste offer from browser and press Enter: ");
@@ -329,10 +323,9 @@ async fn async_main() -> Result<()> {
     println!("Connected! Starting media streams.");
 
     let (video_done_tx, mut video_done_rx) = channel::<()>(1);
-    if let (Some(video_file_name), Some((track, sender))) = (video_file, video_track) {
-        let payload_type = negotiated_payload_type(&sender).await?;
+    if let (Some(video_file_name), Some(track)) = (video_file, video_track) {
         runtime.spawn(Box::pin(async move {
-            if let Err(e) = stream_video(video_file_name, track, is_hevc, payload_type).await {
+            if let Err(e) = stream_video(video_file_name, track, is_hevc).await {
                 eprintln!("video streaming error: {e}");
             }
             let _ = video_done_tx.try_send(());
@@ -342,10 +335,9 @@ async fn async_main() -> Result<()> {
     }
 
     let (audio_done_tx, mut audio_done_rx) = channel::<()>(1);
-    if let (Some(audio_file_name), Some((track, sender))) = (audio_file, audio_track) {
-        let payload_type = negotiated_payload_type(&sender).await?;
+    if let (Some(audio_file_name), Some(track)) = (audio_file, audio_track) {
         runtime.spawn(Box::pin(async move {
-            if let Err(e) = stream_audio(audio_file_name, track, payload_type).await {
+            if let Err(e) = stream_audio(audio_file_name, track).await {
                 eprintln!("audio streaming error: {e}");
             }
             let _ = audio_done_tx.try_send(());
@@ -377,36 +369,16 @@ async fn async_main() -> Result<()> {
 
 // ── Streaming helpers ──────────────────────────────────────────────────────────
 
-// Resolve the payload type negotiated for the sender's (single) codec. write_sample stamps
-// this on every packet, and rtc's write_rtp requires it to match a negotiated sender codec.
-async fn negotiated_payload_type(sender: &Arc<dyn RtpSender>) -> Result<PayloadType> {
-    sender
-        .get_parameters()
-        .await?
-        .rtp_parameters
-        .codecs
-        .first()
-        .map(|codec| codec.payload_type)
-        .ok_or_else(|| anyhow::anyhow!("sender has no negotiated codec"))
-}
-
 async fn stream_video(
     video_file_name: String,
     video_track: Arc<TrackLocalStaticSample>,
     is_hevc: bool,
-    payload_type: PayloadType,
 ) -> Result<()> {
     let file = File::open(&video_file_name)?;
     let reader = BufReader::new(file);
     let mut video_reader = H26xSampleReader::new(reader, 1_048_576, is_hevc);
 
     println!("play video from disk file {video_file_name}");
-    let ssrc = *video_track
-        .ssrcs()
-        .await
-        .first()
-        .ok_or(Error::ErrSenderWithNoSSRCs)?;
-
     // It is important to use a time.Ticker instead of time.Sleep because
     // * avoids accumulating skew, just calling time.Sleep didn't compensate for the time spent parsing the data
     // * works around latency issues with Sleep
@@ -421,7 +393,7 @@ async fn stream_video(
         };
 
         video_track
-            .sample_writer(ssrc, payload_type)
+            .sample_writer()
             .write_sample(&Sample {
                 data: sample.data,
                 duration: if sample.timed {
@@ -444,7 +416,6 @@ async fn stream_video(
 async fn stream_audio(
     audio_file_name: String,
     audio_track: Arc<TrackLocalStaticSample>,
-    payload_type: PayloadType,
 ) -> Result<()> {
     let file = File::open(&audio_file_name)?;
     let reader = BufReader::new(file);
@@ -457,12 +428,6 @@ async fn stream_audio(
     };
 
     println!("play audio from disk file {audio_file_name}");
-    let ssrc = *audio_track
-        .ssrcs()
-        .await
-        .first()
-        .ok_or(Error::ErrSenderWithNoSSRCs)?;
-
     // It is important to use a time.Ticker instead of time.Sleep because
     // * avoids accumulating skew, just calling time.Sleep didn't compensate for the time spent parsing the data
     // * works around latency issues with Sleep
@@ -476,7 +441,7 @@ async fn stream_audio(
         let sample_duration = Duration::from_millis(sample_count * 1000 / 48000);
 
         audio_track
-            .sample_writer(ssrc, payload_type)
+            .sample_writer()
             .write_sample(&Sample {
                 data: page_data.freeze(),
                 duration: sample_duration,

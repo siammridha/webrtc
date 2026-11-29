@@ -479,6 +479,8 @@ fn is_link_local(ip: &IpAddr) -> bool {
 #[derive(Debug)]
 pub(crate) enum PeerConnectionDriverEvent {
     SenderRtp(RTCRtpSenderId, rtp::Packet),
+    /// A packetized sample, sent with the payload type agreed for its codec.
+    SenderSample(RTCRtpSenderId, rtp::Packet),
     SenderRtcp(RTCRtpSenderId, Vec<Box<dyn rtcp::Packet>>),
     ReceiverRtcp(RTCRtpReceiverId, Vec<Box<dyn rtcp::Packet>>),
     RemoteIceTcpPassiveCandidate(Candidate),
@@ -1699,6 +1701,28 @@ where
                 if let Some(mut sender) = core.rtp_sender(sender_id) {
                     if let Err(err) = sender.write_rtp(now, packet) {
                         error!("Failed to send RTP: {}", err);
+                    }
+                } else {
+                    error!(
+                        "Failed to send RTP due to unknown sender id {:?}",
+                        sender_id
+                    );
+                }
+            }
+            PeerConnectionDriverEvent::SenderSample(sender_id, mut packet) => {
+                let mut core = self.inner.core.lock().await;
+                if let Some(mut sender) = core.rtp_sender(sender_id) {
+                    match sender.payload_type(packet.header.ssrc) {
+                        Some(payload_type) => {
+                            packet.header.payload_type = payload_type;
+                            if let Err(err) = sender.write_rtp(now, packet) {
+                                error!("Failed to send RTP: {}", err);
+                            }
+                        }
+                        None => error!(
+                            "Failed to send RTP: no agreed codec for ssrc {}",
+                            packet.header.ssrc
+                        ),
                     }
                 } else {
                     error!(

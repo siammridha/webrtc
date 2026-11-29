@@ -41,11 +41,11 @@ use rtc::peer_connection::configuration::media_engine::{
 };
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceServer;
+use rtc::rtp_transceiver::SSRC;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RTCRtpFecParameters, RtpCodecKind,
 };
-use rtc::rtp_transceiver::{PayloadType, SSRC};
 use rtc::sansio::Protocol;
 use rtc::shared::error::Error as RtcError;
 use std::collections::VecDeque;
@@ -58,15 +58,12 @@ use std::{
     io::{BufReader, Write as IoWrite},
     str::FromStr,
 };
-use webrtc::error::Error;
-use webrtc::media_stream::Track;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
 };
-use webrtc::rtp_transceiver::RtpSender;
 use webrtc::runtime::{Sender, channel};
 
 #[path = "../common/mod.rs"]
@@ -423,7 +420,7 @@ async fn async_main() -> Result<()> {
             }],
         ),
     )?);
-    let sender = peer_connection
+    peer_connection
         .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal>)
         .await?;
 
@@ -471,10 +468,9 @@ async fn async_main() -> Result<()> {
     connected_rx.recv().await;
     println!("Connected! Starting media stream.");
 
-    let payload_type = media_payload_type(&sender).await?;
     let (video_done_tx, mut video_done_rx) = channel::<()>(1);
     runtime.spawn(Box::pin(async move {
-        if let Err(err) = stream_video(video_file, video_track, payload_type).await {
+        if let Err(err) = stream_video(video_file, video_track).await {
             eprintln!("video streaming error: {err}");
         }
         let _ = video_done_tx.try_send(());
@@ -494,39 +490,15 @@ async fn async_main() -> Result<()> {
 
 // ── Streaming ─────────────────────────────────────────────────────────────────
 
-/// The negotiated payload type of the *media* codec.
-///
-/// Not `codecs.first()`, as the other examples can afford: this sender's codec list also contains
-/// the repair codec, and stamping frames with that payload type would send the video as if it were
-/// FEC.
-async fn media_payload_type(sender: &Arc<dyn RtpSender>) -> Result<PayloadType> {
-    sender
-        .get_parameters()
-        .await?
-        .rtp_parameters
-        .codecs
-        .iter()
-        .find(|codec| !codec.rtp_codec.mime_type.to_lowercase().contains("flexfec"))
-        .map(|codec| codec.payload_type)
-        .ok_or_else(|| anyhow::anyhow!("sender has no negotiated media codec"))
-}
-
 async fn stream_video(
     video_file_name: String,
     video_track: Arc<TrackLocalStaticSample>,
-    payload_type: PayloadType,
 ) -> Result<()> {
     let file = File::open(&video_file_name)?;
     let reader = BufReader::new(file);
     let (mut ivf, header) = IVFReader::new(reader)?;
 
     println!("play video from disk file {video_file_name}");
-    let ssrc = *video_track
-        .ssrcs()
-        .await
-        .first()
-        .ok_or(Error::ErrSenderWithNoSSRCs)?;
-
     // Send the file a frame at a time, paced at playback speed. Sending it all at once would
     // produce loss of its own and confuse the loss this example induces on purpose.
     let sleep_time = Duration::from_millis(
@@ -544,7 +516,7 @@ async fn stream_video(
         };
 
         video_track
-            .sample_writer(ssrc, payload_type)
+            .sample_writer()
             .write_sample(&Sample {
                 data: frame.freeze(),
                 duration: Duration::from_secs(1),

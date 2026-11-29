@@ -29,15 +29,14 @@
 //! );
 //! let local_track = Arc::new(TrackLocalStaticSample::new(Instant::now(), track)?); // Exemption: usage in #doctest code
 //!
-//! // Write a raw VP8/H.264 frame as a sample
+//! // Once added to a peer connection, write a raw VP8/H.264 frame as a sample
 //! let sample = Sample {
 //!     data: bytes::Bytes::from(vec![0x00, 0x01, 0x02]),
 //!     duration: Duration::from_millis(33), // ~30 fps
 //!     ..Sample::new(Instant::now())
 //! };
 //!
-//! // Write the sample to SSRC 1234 and PT 96
-//! local_track.write_sample(1234, 96, &sample, &[]).await?;
+//! local_track.write_sample(&sample).await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -48,7 +47,7 @@ use crate::peer_connection::driver::PeerConnectionDriverEvent;
 use crate::runtime::{Receiver, Sender};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::rtp_transceiver::RTCRtpSenderId;
-use rtc::rtp_transceiver::rtp_sender::RTCRtpParameters;
+use rtc::rtp_transceiver::rtp_sender::{RTCRtpEncodingParameters, RTCRtpParameters};
 use rtc::{rtcp, rtp};
 
 /// Events that can occur on a [`TrackLocal`] (a track we send).
@@ -77,6 +76,8 @@ pub mod static_sample;
 pub struct TrackLocalContext {
     pub(crate) rtp_sender_id: RTCRtpSenderId,
     pub(crate) rtp_parameters: RTCRtpParameters,
+    /// With the SSRC the sender picked for each.
+    pub(crate) encodings: Vec<RTCRtpEncodingParameters>,
     pub(crate) driver_event_tx: Sender<PeerConnectionDriverEvent>,
 }
 
